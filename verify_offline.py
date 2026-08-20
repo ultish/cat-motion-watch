@@ -6,20 +6,24 @@ no real ntfy topic. Run it with `python verify_offline.py`.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urljoin
 
 import cv2
 import numpy as np
 
 import config
 import notify
+import whep
 from config import Config
 from motion import MotionDetector, MotionEvent
 from notify import NtfyNotifier, SnapshotNotifier
+from whep import WhepStream
 
 JPEG_MAGIC = b"\xff\xd8\xff"
 FAKE_TOPIC = "fake-topic-offline-only-do-not-publish"
@@ -166,6 +170,31 @@ def check_snapshot_writes_a_readable_jpg() -> None:
         print(f"  cv2.imread round-trip: {reloaded.shape} == {event.frame.shape}")
 
 
+def check_relative_location_resolves() -> None:
+    endpoint = "https://spr.pawshotel.au/sd24/whep"
+    resolved = urljoin(endpoint, "/sd24/whep/8f3a9c21-d7e6-4b05-9a11-000000000000")
+    assert resolved == (
+        "https://spr.pawshotel.au/sd24/whep/8f3a9c21-d7e6-4b05-9a11-000000000000"
+    ), resolved
+    print(f"  {endpoint} + relative Location -> {resolved}")
+
+
+def check_close_is_idempotent_and_survives_a_failing_delete() -> None:
+    async def close_twice(delete_raises: bool) -> int:
+        stream = WhepStream("https://example.invalid/whep")
+        stream._resource_url = "https://example.invalid/whep/session-1"
+        with mock.patch.object(whep.requests, "delete") as delete:
+            if delete_raises:
+                delete.side_effect = RuntimeError("network down")
+            await stream.close()
+            await stream.close()
+            return delete.call_count
+
+    assert asyncio.run(close_twice(delete_raises=False)) == 1, "DELETE was not sent exactly once"
+    assert asyncio.run(close_twice(delete_raises=True)) == 1, "failing DELETE was not attempted"
+    print("  two close() calls issue exactly one DELETE, and a failing DELETE does not raise")
+
+
 CHECKS = [
     check_config_defaults,
     check_config_parses_strings_to_types,
@@ -173,6 +202,8 @@ CHECKS = [
     check_cooldown_suppresses_second_event,
     check_ntfy_builds_the_right_request,
     check_snapshot_writes_a_readable_jpg,
+    check_relative_location_resolves,
+    check_close_is_idempotent_and_survives_a_failing_delete,
 ]
 
 
