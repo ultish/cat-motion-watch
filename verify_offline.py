@@ -7,14 +7,22 @@ no real ntfy topic. Run it with `python verify_offline.py`.
 from __future__ import annotations
 
 import os
+import tempfile
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+import cv2
 import numpy as np
 
 import config
+import notify
 from config import Config
-from motion import MotionDetector
+from motion import MotionDetector, MotionEvent
+from notify import NtfyNotifier, SnapshotNotifier
+
+JPEG_MAGIC = b"\xff\xd8\xff"
+FAKE_TOPIC = "fake-topic-offline-only-do-not-publish"
 
 FRAME_HEIGHT, FRAME_WIDTH = 720, 1280
 RECT = (400, 300, 200, 150)
@@ -105,11 +113,66 @@ def check_cooldown_suppresses_second_event() -> None:
     print(f"  cooldown=0s:  same second frame fired, bbox={fired.bbox}")
 
 
+def synthetic_event() -> MotionEvent:
+    return MotionEvent(
+        timestamp=datetime(2026, 8, 20, 14, 30, 5),
+        frame=synthetic_frame(RECT),
+        area_fraction=0.0368,
+        bbox=RECT,
+    )
+
+
+def check_ntfy_builds_the_right_request() -> None:
+    event = synthetic_event()
+    with mock.patch.object(notify.requests, "put") as put:
+        NtfyNotifier(FAKE_TOPIC).notify(event)
+
+    assert put.call_count == 1, put.call_count
+    url = put.call_args.args[0]
+    body = put.call_args.kwargs["data"]
+    headers = put.call_args.kwargs["headers"]
+
+    assert url == f"https://ntfy.sh/{FAKE_TOPIC}", url
+    assert isinstance(body, bytes), type(body)
+    assert body[:3] == JPEG_MAGIC, body[:8]
+    assert headers["Filename"] == "20260820-143005.jpg", headers["Filename"]
+    assert headers["Content-Type"] == "image/jpeg", headers["Content-Type"]
+    assert headers["Message"], headers
+
+    decoded = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded.shape == event.frame.shape, (decoded.shape, event.frame.shape)
+
+    print(f"  PUT {url}")
+    print(f"  body: {len(body)} bytes starting {body[:3]!r}, decodes back to {decoded.shape}")
+    print(f"  headers: {headers}")
+
+
+def check_snapshot_writes_a_readable_jpg() -> None:
+    event = synthetic_event()
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot_dir = Path(tmp) / "nested" / "snapshots"
+        SnapshotNotifier(snapshot_dir).notify(event)
+
+        written = sorted(snapshot_dir.glob("*.jpg"))
+        assert len(written) == 1, written
+        path = written[0]
+        assert path.name == "20260820-143005-000000.jpg", path.name
+        assert path.read_bytes()[:3] == JPEG_MAGIC, path.read_bytes()[:8]
+
+        reloaded = cv2.imread(str(path))
+        assert reloaded is not None, f"cv2.imread could not read {path}"
+        assert reloaded.shape == event.frame.shape, (reloaded.shape, event.frame.shape)
+        print(f"  wrote {path.name} ({path.stat().st_size} bytes)")
+        print(f"  cv2.imread round-trip: {reloaded.shape} == {event.frame.shape}")
+
+
 CHECKS = [
     check_config_defaults,
     check_config_parses_strings_to_types,
     check_detector_fires_on_moving_rectangle,
     check_cooldown_suppresses_second_event,
+    check_ntfy_builds_the_right_request,
+    check_snapshot_writes_a_readable_jpg,
 ]
 
 
