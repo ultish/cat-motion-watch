@@ -25,7 +25,7 @@ class Notifier(Protocol):
 
 def _summary(event: MotionEvent) -> str:
     x, y, w, h = event.bbox
-    return f"{event.area_fraction:.1%} of frame moved at ({x},{y}) {w}x{h}"
+    return f"{event.area_fraction:.2%} of frame moved at ({x},{y}) {w}x{h}"
 
 
 class TerminalNotifier:

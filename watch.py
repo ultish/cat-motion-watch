@@ -79,6 +79,10 @@ def main() -> None:
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
+    # aiortc logs every SDP line and every RTP packet at DEBUG, which buries the
+    # heartbeat that --debug exists to show.
+    for noisy in ("aiortc", "aioice", "av"):
+        logging.getLogger(noisy).setLevel(logging.INFO)
 
     try:
         asyncio.run(watch(Config.from_env()))
