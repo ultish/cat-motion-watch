@@ -1,0 +1,6 @@
+# Local-dev only. Copy to .dev.vars (gitignored) before `npx wrangler dev`.
+# These values never reach production: the deployed Worker reads the real
+# tokens from `wrangler secret put`. Generate real ones with
+#   openssl rand -hex 32
+INGEST_TOKEN=local-dev-ingest-token
+VIEW_TOKEN=local-dev-view-token

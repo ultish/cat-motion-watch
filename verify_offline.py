@@ -29,7 +29,14 @@ import presence
 import whep
 from config import Config
 from motion import MotionDetector, MotionEvent
-from notify import Alert, NtfyNotifier, SnapshotNotifier, TerminalNotifier
+from ptz import PtzClient, PtzError
+from notify import (
+    Alert,
+    HistoryNotifier,
+    NtfyNotifier,
+    SnapshotNotifier,
+    TerminalNotifier,
+)
 from presence import PresenceDetector, PresenceEvent
 from watch import build_notifiers, dispatch
 from whep import WhepStream
@@ -71,6 +78,12 @@ def check_config_defaults() -> None:
     assert cfg.presence_absent_timeout_seconds == 300.0, cfg.presence_absent_timeout_seconds
     assert cfg.presence_check_interval_seconds == 3.0, cfg.presence_check_interval_seconds
     assert cfg.presence_confidence_threshold == 0.25, cfg.presence_confidence_threshold
+    assert cfg.history_url is None, cfg.history_url
+    assert cfg.history_ingest_token is None, cfg.history_ingest_token
+    assert cfg.ptz_origin == "https://sprlive.pawshotel.au", cfg.ptz_origin
+    assert cfg.ptz_cam_id == "sd24", cfg.ptz_cam_id
+    assert cfg.ptz_username is None, cfg.ptz_username
+    assert cfg.ptz_password is None, cfg.ptz_password
     print(f"  defaults: {cfg}")
 
 
@@ -84,6 +97,12 @@ def check_config_parses_strings_to_types() -> None:
         "PRESENCE_ABSENT_TIMEOUT_SECONDS": "90",
         "PRESENCE_CHECK_INTERVAL_SECONDS": "1.5",
         "PRESENCE_CONFIDENCE_THRESHOLD": "0.4",
+        "HISTORY_URL": "https://cat-cam-history.example.workers.dev/",
+        "HISTORY_INGEST_TOKEN": "test-ingest-token",
+        "PTZ_ORIGIN": "https://sprlive.example.invalid/",
+        "PTZ_CAM_ID": "sd99",
+        "PTZ_USERNAME": "ptz-user",
+        "PTZ_PASSWORD": "ptz-pass",
     }
     with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
         config, "load_dotenv", lambda *a, **k: None
@@ -101,12 +120,55 @@ def check_config_parses_strings_to_types() -> None:
     assert cfg.presence_absent_timeout_seconds == 90.0, cfg.presence_absent_timeout_seconds
     assert cfg.presence_check_interval_seconds == 1.5, cfg.presence_check_interval_seconds
     assert cfg.presence_confidence_threshold == 0.4, cfg.presence_confidence_threshold
+    assert cfg.history_url == "https://cat-cam-history.example.workers.dev", cfg.history_url
+    assert cfg.history_ingest_token == "test-ingest-token", cfg.history_ingest_token
     print(f"  parsed: cooldown={cfg.motion_cooldown_seconds!r} area={cfg.motion_area_fraction!r}")
     print(
         f"  parsed: absent_timeout={cfg.presence_absent_timeout_seconds!r}"
         f" interval={cfg.presence_check_interval_seconds!r}"
         f" confidence={cfg.presence_confidence_threshold!r}"
     )
+    print(f"  parsed: history_url={cfg.history_url!r}")
+    assert cfg.ptz_origin == "https://sprlive.example.invalid", cfg.ptz_origin
+    assert cfg.ptz_cam_id == "sd99", cfg.ptz_cam_id
+    assert cfg.ptz_username == "ptz-user", cfg.ptz_username
+    assert cfg.ptz_password == "ptz-pass", cfg.ptz_password
+    assert "***" in repr(cfg) and "ptz-pass" not in repr(cfg), repr(cfg)
+    print(f"  parsed: ptz_origin={cfg.ptz_origin!r} cam={cfg.ptz_cam_id!r} user={cfg.ptz_username!r}")
+
+
+def check_config_rejects_half_history() -> None:
+    for env in (
+        {"HISTORY_URL": "https://example.invalid"},
+        {"HISTORY_INGEST_TOKEN": "token-only"},
+    ):
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            config, "load_dotenv", lambda *a, **k: None
+        ):
+            try:
+                Config.from_env()
+            except ValueError as error:
+                assert "must be set together" in str(error), error
+            else:
+                raise AssertionError(f"accepted half-set history env {env}")
+    print("  HISTORY_URL or HISTORY_INGEST_TOKEN alone raises")
+
+
+def check_config_rejects_half_ptz() -> None:
+    for env in (
+        {"PTZ_USERNAME": "ptz-user"},
+        {"PTZ_PASSWORD": "ptz-pass"},
+    ):
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            config, "load_dotenv", lambda *a, **k: None
+        ):
+            try:
+                Config.from_env()
+            except ValueError as error:
+                assert "must be set together" in str(error), error
+            else:
+                raise AssertionError(f"accepted half-set ptz env {env}")
+    print("  PTZ_USERNAME or PTZ_PASSWORD alone raises")
 
 
 def check_detector_fires_on_moving_rectangle() -> None:
@@ -312,6 +374,39 @@ def check_ntfy_builds_the_right_request() -> None:
     print(f"  headers: {headers}")
 
 
+def check_history_builds_the_right_request() -> None:
+    event = synthetic_event()
+    presence_event = synthetic_presence_event()
+    origin = "https://cat-cam-history.example.workers.dev"
+    token = "test-ingest-token"
+    with mock.patch.object(notify.requests, "post") as post:
+        post.return_value.json.return_value = {"key": "events/x.jpg", "evicted": 0}
+        HistoryNotifier(origin, token).notify(event)
+        HistoryNotifier(origin, token).notify(presence_event)
+
+    assert post.call_count == 2, post.call_count
+    motion_call, missing_call = post.call_args_list
+    assert motion_call.args[0] == f"{origin}/ingest", motion_call.args[0]
+    body = motion_call.kwargs["data"]
+    headers = motion_call.kwargs["headers"]
+    assert isinstance(body, bytes), type(body)
+    assert body[:3] == JPEG_MAGIC, body[:8]
+    assert headers["Authorization"] == f"Bearer {token}", headers["Authorization"]
+    assert headers["Content-Type"] == "image/jpeg", headers["Content-Type"]
+    assert headers["X-Alert-Kind"] == "motion", headers["X-Alert-Kind"]
+    assert headers["X-Alert-Message"] == event.describe(), headers["X-Alert-Message"]
+    assert headers["X-Alert-Timestamp"].startswith("2026-08-20T14:30:05"), headers[
+        "X-Alert-Timestamp"
+    ]
+    assert missing_call.kwargs["headers"]["X-Alert-Kind"] == "cat_missing"
+
+    decoded = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded.shape == event.frame.shape, (decoded.shape, event.frame.shape)
+    print(f"  POST {motion_call.args[0]}")
+    print(f"  motion kind={headers['X-Alert-Kind']} ts={headers['X-Alert-Timestamp']}")
+    print(f"  presence kind={missing_call.kwargs['headers']['X-Alert-Kind']}")
+
+
 def check_snapshot_writes_a_readable_jpg() -> None:
     event = synthetic_event()
     with tempfile.TemporaryDirectory() as tmp:
@@ -340,14 +435,23 @@ def check_presence_event_satisfies_the_alert_protocol() -> None:
             TerminalNotifier(),
             SnapshotNotifier(snapshot_dir),
             NtfyNotifier(FAKE_TOPIC),
+            HistoryNotifier("https://example.invalid", "token"),
         ]
-        with mock.patch.object(notify.requests, "put") as put:
+        with mock.patch.object(notify.requests, "put") as put, mock.patch.object(
+            notify.requests, "post"
+        ) as post:
+            post.return_value.json.return_value = {"key": "events/x.jpg", "evicted": 0}
             for alert in alerts:
                 for notifier in notifiers:
                     notifier.notify(alert)
         written = sorted(path.name for path in snapshot_dir.glob("*.jpg"))
 
     assert put.call_count == 2, put.call_count
+    assert post.call_count == 2, post.call_count
+    assert [call.kwargs["headers"]["X-Alert-Kind"] for call in post.call_args_list] == [
+        "motion",
+        "cat_missing",
+    ]
     headers = [call.kwargs["headers"] for call in put.call_args_list]
     assert [header["Title"] for header in headers] == ["Cat motion", "Cat missing"], headers
     assert [header["Message"] for header in headers] == [a.describe() for a in alerts], headers
@@ -358,7 +462,11 @@ def check_presence_event_satisfies_the_alert_protocol() -> None:
     print(f"  snapshots: {written}")
 
 
-def config_with(ntfy_topic: str | None) -> Config:
+def config_with(
+    ntfy_topic: str | None,
+    history_url: str | None = None,
+    history_ingest_token: str | None = None,
+) -> Config:
     return Config(
         whep_url="https://example.invalid/whep",
         ntfy_topic=ntfy_topic,
@@ -368,6 +476,12 @@ def config_with(ntfy_topic: str | None) -> Config:
         presence_absent_timeout_seconds=300.0,
         presence_check_interval_seconds=3.0,
         presence_confidence_threshold=0.25,
+        history_url=history_url,
+        history_ingest_token=history_ingest_token,
+        ptz_origin="https://sprlive.pawshotel.au",
+        ptz_cam_id="sd24",
+        ptz_username=None,
+        ptz_password=None,
     )
 
 
@@ -391,6 +505,27 @@ def check_ntfy_absent_without_a_topic() -> None:
     print(f"  NTFY_TOPIC set:   {with_topic}")
 
 
+def check_history_absent_without_url() -> None:
+    without = [type(n).__name__ for n in build_notifiers(config_with(None))]
+    with_history = [
+        type(n).__name__
+        for n in build_notifiers(
+            config_with(
+                None,
+                history_url="https://example.invalid",
+                history_ingest_token="token",
+            )
+        )
+    ]
+
+    assert "HistoryNotifier" not in without, without
+    assert "HistoryNotifier" in with_history, with_history
+    assert without == ["TerminalNotifier", "SnapshotNotifier"], without
+    assert with_history == [*without, "HistoryNotifier"], with_history
+    print(f"  history unset: {without}")
+    print(f"  history set:   {with_history}")
+
+
 def check_dispatch_survives_a_failing_notifier() -> None:
     delivered: list[Alert] = []
 
@@ -406,6 +541,102 @@ def check_dispatch_survives_a_failing_notifier() -> None:
     asyncio.run(dispatch([Exploding(), Recording(), Exploding()], event))
     assert delivered == [event], delivered
     print(f"  2 of 3 notifiers raised, the third still delivered {len(delivered)} event")
+
+
+def _ptz_session(logged_in: bool = True, nonce: str = "abc123def0") -> mock.Mock:
+    session = mock.Mock()
+    session.cookies.keys.return_value = (
+        ["wordpress_logged_in_deadbeef"] if logged_in else ["wordpress_test_cookie"]
+    )
+    login_page = mock.Mock(text="", url="https://sprlive.example.invalid/wp-login.php")
+    after_login = mock.Mock(
+        text="",
+        url=(
+            "https://sprlive.example.invalid/my-camera/"
+            if logged_in
+            else "https://sprlive.example.invalid/wp-login.php"
+        ),
+    )
+    camera = mock.Mock(
+        text=f'var CAM_ID = "sd24";\nvar PTZ_NONCE = "{nonce}";',
+        url="https://sprlive.example.invalid/my-camera/",
+    )
+    ptz = mock.Mock()
+    ptz.json.return_value = {"ok": True}
+    ptz.raise_for_status.return_value = None
+
+    def get(url: str, **kwargs: Any) -> mock.Mock:
+        if url.endswith("/wp-login.php"):
+            return login_page
+        return camera
+
+    def post(url: str, **kwargs: Any) -> mock.Mock:
+        if url.endswith("/wp-login.php"):
+            return after_login
+        return ptz
+
+    session.get.side_effect = get
+    session.post.side_effect = post
+    return session
+
+
+def check_ptz_login_then_move() -> None:
+    session = _ptz_session()
+    client = PtzClient(
+        origin="https://sprlive.example.invalid",
+        cam_id="sd24",
+        username="ptz-user",
+        password="ptz-pass",
+        session=session,
+    )
+    client.move("down")
+
+    assert session.get.call_count == 2, session.get.call_args_list
+    login_post = session.post.call_args_list[0]
+    assert login_post.args[0] == "https://sprlive.example.invalid/wp-login.php"
+    assert login_post.kwargs["data"]["log"] == "ptz-user"
+    assert login_post.kwargs["data"]["pwd"] == "ptz-pass"
+    assert login_post.kwargs["data"]["redirect_to"].endswith("/my-camera/")
+
+    ptz_post = session.post.call_args_list[1]
+    assert ptz_post.args[0] == "https://sprlive.example.invalid/wp-json/paws/v1/ptz"
+    assert ptz_post.kwargs["json"] == {"cam_id": "sd24", "direction": "down"}
+    assert ptz_post.kwargs["headers"]["X-WP-Nonce"] == "abc123def0"
+    print(f"  login POST then PTZ POST {ptz_post.kwargs['json']}")
+
+
+def check_ptz_rejects_bad_direction_and_failed_login() -> None:
+    session = _ptz_session()
+    client = PtzClient(
+        origin="https://sprlive.example.invalid",
+        cam_id="sd24",
+        username="ptz-user",
+        password="ptz-pass",
+        session=session,
+    )
+    try:
+        client.move("diagonal")
+    except ValueError as error:
+        assert "direction" in str(error), error
+    else:
+        raise AssertionError("accepted an unknown direction")
+    assert session.post.call_count == 0, "bad direction must not hit the network"
+
+    failed = _ptz_session(logged_in=False)
+    broken = PtzClient(
+        origin="https://sprlive.example.invalid",
+        cam_id="sd24",
+        username="ptz-user",
+        password="wrong",
+        session=failed,
+    )
+    try:
+        broken.login()
+    except PtzError as error:
+        assert "login failed" in str(error), error
+    else:
+        raise AssertionError("failed login did not raise")
+    print("  unknown direction raises locally; failed login raises PtzError")
 
 
 def check_relative_location_resolves() -> None:
@@ -460,6 +691,8 @@ def check_ctrl_c_deletes_the_session() -> None:
 CHECKS = [
     check_config_defaults,
     check_config_parses_strings_to_types,
+    check_config_rejects_half_history,
+    check_config_rejects_half_ptz,
     check_detector_fires_on_moving_rectangle,
     check_event_frame_is_annotated_without_touching_the_source,
     check_cooldown_suppresses_second_event,
@@ -468,10 +701,14 @@ CHECKS = [
     check_presence_returns_promptly,
     check_presence_throttles_inference,
     check_ntfy_builds_the_right_request,
+    check_history_builds_the_right_request,
     check_snapshot_writes_a_readable_jpg,
     check_presence_event_satisfies_the_alert_protocol,
     check_ntfy_absent_without_a_topic,
+    check_history_absent_without_url,
     check_dispatch_survives_a_failing_notifier,
+    check_ptz_login_then_move,
+    check_ptz_rejects_bad_direction_and_failed_login,
     check_relative_location_resolves,
     check_close_is_idempotent_and_survives_a_failing_delete,
     check_ctrl_c_deletes_the_session,

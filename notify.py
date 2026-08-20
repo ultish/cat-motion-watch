@@ -23,6 +23,7 @@ class Alert(Protocol):
     timestamp: datetime
     frame: np.ndarray
     title: str
+    kind: str
 
     def describe(self) -> str: ...
 
@@ -83,3 +84,33 @@ class NtfyNotifier:
         )
         response.raise_for_status()
         log.info("ntfy alert published to %s", self._url)
+
+
+class HistoryNotifier:
+    def __init__(self, url: str, token: str) -> None:
+        self._ingest_url = url.rstrip("/") + "/ingest"
+        self._token = token
+
+    def notify(self, alert: Alert) -> None:
+        encoded, buffer = cv2.imencode(".jpg", alert.frame)
+        if not encoded:
+            raise OSError("cv2.imencode failed for the alert frame")
+
+        response = requests.post(
+            self._ingest_url,
+            data=buffer.tobytes(),
+            headers={
+                "Authorization": f"Bearer {self._token}",
+                "Content-Type": "image/jpeg",
+                "X-Alert-Kind": alert.kind,
+                "X-Alert-Timestamp": alert.timestamp.astimezone().isoformat(),
+                "X-Alert-Message": alert.describe(),
+            },
+            timeout=15,
+        )
+        response.raise_for_status()
+        try:
+            key = response.json().get("key")
+        except ValueError:
+            key = None
+        log.info("history ingest %s -> %s", response.status_code, key)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -20,6 +21,7 @@ class MotionEvent:
     frame: np.ndarray
     area_fraction: float
     bbox: tuple[int, int, int, int]
+    kind: Literal["motion"] = "motion"
     label: str | None = None
     title: str = "Cat motion"
 

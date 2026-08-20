@@ -9,6 +9,7 @@ from config import Config
 from motion import MotionDetector
 from notify import (
     Alert,
+    HistoryNotifier,
     Notifier,
     NtfyNotifier,
     SnapshotNotifier,
@@ -29,6 +30,10 @@ def build_notifiers(config: Config) -> list[Notifier]:
     ]
     if config.ntfy_topic:
         notifiers.append(NtfyNotifier(config.ntfy_topic))
+    if config.history_url and config.history_ingest_token:
+        notifiers.append(
+            HistoryNotifier(config.history_url, config.history_ingest_token)
+        )
     return notifiers
 
 

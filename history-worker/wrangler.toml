@@ -1,0 +1,30 @@
+name = "cat-cam-history"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# Publish only to https://cat-cam-history.<your-subdomain>.workers.dev.
+# There is deliberately no `routes`, `route`, `zone_id` or `zone_name` key in
+# this file: any of those would attach the Worker to a real domain on the
+# account and change DNS. verify.sh fails the build if one appears.
+workers_dev = true
+
+# Retention cap. The newest MAX_EVENTS objects are kept; every successful
+# /ingest deletes anything older than that. Not a secret, so it lives here.
+# `wrangler dev --var MAX_EVENTS:3` overrides it for a run, which is how
+# verify.sh proves the eviction path without editing this file.
+[vars]
+MAX_EVENTS = "2000"
+
+# INGEST_TOKEN and VIEW_TOKEN are deliberately NOT here. Workers vars and
+# secrets share one namespace, so a var of the same name in this file would
+# overwrite the real secret on the next `wrangler deploy` and publish the
+# placeholder as the live token. Local dev reads them from .dev.vars
+# (gitignored, copy .dev.vars.example); production gets them from
+# `wrangler secret put`. See README.md.
+
+[[r2_buckets]]
+binding = "ALERTS_BUCKET"
+bucket_name = "cat-cam-alerts"
+
+[observability]
+enabled = true
