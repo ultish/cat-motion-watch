@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -243,6 +245,30 @@ def check_close_is_idempotent_and_survives_a_failing_delete() -> None:
     print("  two close() calls issue exactly one DELETE, and a failing DELETE does not raise")
 
 
+def check_ctrl_c_deletes_the_session() -> None:
+    async def interrupt_mid_stream() -> None:
+        stream = WhepStream("https://example.invalid/whep")
+        async with stream:
+            stream._resource_url = "https://example.invalid/whep/session-1"
+            threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+            await asyncio.sleep(30)
+
+    async def noop(self: WhepStream) -> None:
+        pass
+
+    with mock.patch.object(whep.requests, "delete") as delete, mock.patch.object(
+        WhepStream, "connect", noop
+    ):
+        try:
+            asyncio.run(interrupt_mid_stream())
+            raise AssertionError("SIGINT did not interrupt the run")
+        except KeyboardInterrupt:
+            pass
+
+    assert delete.call_count == 1, f"SIGINT left the session dangling ({delete.call_count})"
+    print(f"  SIGINT mid-stream -> {delete.call_args} then KeyboardInterrupt")
+
+
 CHECKS = [
     check_config_defaults,
     check_config_parses_strings_to_types,
@@ -254,6 +280,7 @@ CHECKS = [
     check_dispatch_survives_a_failing_notifier,
     check_relative_location_resolves,
     check_close_is_idempotent_and_survives_a_failing_delete,
+    check_ctrl_c_deletes_the_session,
 ]
 
 
