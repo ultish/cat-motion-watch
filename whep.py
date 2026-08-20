@@ -9,6 +9,7 @@ from urllib.parse import urljoin
 import numpy as np
 import requests
 from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
+from aiortc.mediastreams import MediaStreamError
 
 log = logging.getLogger(__name__)
 
@@ -84,7 +85,15 @@ class WhepStream:
         if self._track is None:
             raise RuntimeError("connect() must run before frames()")
         while True:
-            frame = await self._track.recv()
+            try:
+                frame = await self._track.recv()
+            except MediaStreamError:
+                # aiortc raises this for every end of stream, including the
+                # ordinary ones: ICE consent expiring, the server restarting,
+                # the wifi dropping. None of those are this program crashing,
+                # so the iterator ends and the caller decides what to do next.
+                log.info("track ended, no more frames on this session")
+                return
             yield frame.to_ndarray(format="bgr24")
 
     async def close(self) -> None:

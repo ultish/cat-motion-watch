@@ -21,6 +21,7 @@ from whep import WhepStream
 log = logging.getLogger("watch")
 
 HEARTBEAT_SECONDS = 5.0
+RECONNECT_DELAY_SECONDS = 5.0
 
 
 def build_notifiers(config: Config) -> list[Notifier]:
@@ -60,6 +61,25 @@ async def watch(config: Config) -> None:
     notifiers = build_notifiers(config)
     log.info("notifiers: %s", ", ".join(type(n).__name__ for n in notifiers))
 
+    # The detectors are built once, above the reconnect loop, and outlive any
+    # single WHEP session. Rebuilding them per session would reset the presence
+    # clock, so a dropped connection would silently postpone a cat_missing
+    # alert by another full timeout instead of counting through the outage.
+    while True:
+        try:
+            await stream_session(config, detector, presence, notifiers)
+        except Exception:
+            log.exception("stream session failed")
+        log.info("reconnecting in %.0fs", RECONNECT_DELAY_SECONDS)
+        await asyncio.sleep(RECONNECT_DELAY_SECONDS)
+
+
+async def stream_session(
+    config: Config,
+    detector: MotionDetector,
+    presence: PresenceDetector,
+    notifiers: list[Notifier],
+) -> None:
     async with WhepStream(config.whep_url) as stream:
         frames = 0
         started = last_heartbeat = time.monotonic()
@@ -85,6 +105,9 @@ async def watch(config: Config) -> None:
             if now - last_heartbeat >= HEARTBEAT_SECONDS:
                 log.debug("%d frames, %.1f fps", frames, frames / (now - started))
                 last_heartbeat = now
+
+    elapsed = time.monotonic() - started
+    log.info("session ended after %d frames over %.0fs", frames, elapsed)
 
 
 def main() -> None:

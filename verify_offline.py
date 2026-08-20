@@ -26,6 +26,7 @@ import numpy as np
 import config
 import notify
 import presence
+import watch as watch_module
 import whep
 from config import Config
 from motion import MotionDetector, MotionEvent
@@ -639,6 +640,58 @@ def check_ptz_rejects_bad_direction_and_failed_login() -> None:
     print("  unknown direction raises locally; failed login raises PtzError")
 
 
+def check_frames_ends_cleanly_when_the_track_drops() -> None:
+    class DroppingTrack:
+        def __init__(self, good: int) -> None:
+            self.remaining = good
+
+        async def recv(self) -> SimpleNamespace:
+            if self.remaining == 0:
+                raise whep.MediaStreamError("Connection closed")
+            self.remaining -= 1
+            return SimpleNamespace(to_ndarray=lambda format: synthetic_frame())
+
+    async def drain() -> int:
+        stream = WhepStream("https://example.invalid/whep")
+        stream._track = DroppingTrack(good=3)
+        return len([frame async for frame in stream.frames()])
+
+    delivered = asyncio.run(drain())
+    assert delivered == 3, f"expected the 3 good frames, got {delivered}"
+    print(f"  {delivered} frames delivered, then the drop ended the iterator")
+    print("  MediaStreamError no longer escapes as an unhandled traceback")
+
+
+def check_watch_reconnects_and_keeps_the_same_detectors() -> None:
+    sessions: list[tuple[int, int]] = []
+    slept: list[float] = []
+
+    async def fake_session(cfg, detector, presence_detector, notifiers) -> None:
+        sessions.append((id(detector), id(presence_detector)))
+        if len(sessions) == 3:
+            raise KeyboardInterrupt
+
+
+    async def fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    with mock.patch.object(watch_module, "stream_session", fake_session), mock.patch.object(
+        watch_module.asyncio, "sleep", fake_sleep
+    ), mock.patch.object(presence, "YOLO", lambda _path: FakeModel(seen=True)):
+        try:
+            asyncio.run(watch_module.watch(config_with(None)))
+        except KeyboardInterrupt:
+            pass
+
+    assert len(sessions) == 3, f"did not reconnect: {len(sessions)} session(s)"
+    assert len(set(sessions)) == 1, f"detectors were rebuilt across reconnects: {sessions}"
+    assert slept == [watch_module.RECONNECT_DELAY_SECONDS] * 2, slept
+
+    print(f"  a dropped session reconnected {len(sessions)} times, sleeping {slept}")
+    print("  same MotionDetector and PresenceDetector objects every time, so the")
+    print("  absence clock counts through the outage instead of restarting")
+
+
 def check_relative_location_resolves() -> None:
     endpoint = "https://spr.pawshotel.au/sd24/whep"
     resolved = urljoin(endpoint, "/sd24/whep/8f3a9c21-d7e6-4b05-9a11-000000000000")
@@ -709,6 +762,8 @@ CHECKS = [
     check_dispatch_survives_a_failing_notifier,
     check_ptz_login_then_move,
     check_ptz_rejects_bad_direction_and_failed_login,
+    check_frames_ends_cleanly_when_the_track_drops,
+    check_watch_reconnects_and_keeps_the_same_detectors,
     check_relative_location_resolves,
     check_close_is_idempotent_and_survives_a_failing_delete,
     check_ctrl_c_deletes_the_session,
