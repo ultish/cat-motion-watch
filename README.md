@@ -13,6 +13,17 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+Budget disk and time for this. Presence detection pulls in `ultralytics`, which
+pulls in PyTorch, and that dwarfs the rest of the app: the virtualenv measured
+238 MB before and 1.2 GB after, so about 1 GB of the install exists purely to
+answer "is the cat in frame". PyTorch alone is 529 MB. The YOLOv8n weights are a
+further 6.2 MB, downloaded to `yolov8n.pt` on the first run rather than shipped.
+
+`ultralytics` also depends on `opencv-python`, which installs into the same
+`cv2/` directory as the `opencv-python-headless` this project used to pin. Both
+cannot coexist, so `requirements.txt` now pins the non-headless build, which is
+the one that actually ends up on disk.
+
 ## Configure
 
 ```
