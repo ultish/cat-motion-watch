@@ -48,6 +48,19 @@ If the false positives get annoying, the natural follow-up is an object-detectio
 pass such as YOLOv8n behind a `classify(frame, bbox) -> str | None` hook, filling
 in the `label` field that `MotionEvent` already carries.
 
+For the first second or two of every run, aiortc logs a burst of `H264Decoder()
+failed to decode, skipping package` warnings. This is normal. A WHEP subscriber
+joins an H264 stream already in progress, so it receives frames that reference a
+keyframe it never saw. aiortc asks the server for a fresh keyframe and decoding
+starts once it arrives. The warnings stop on their own; if they do not, and the
+fps heartbeat stays at zero, then something is genuinely wrong.
+
+The default `MOTION_AREA_FRACTION` was calibrated against this camera at night,
+where it runs in infrared and the picture is black and white. Daylight brings
+colour, harder shadows and moving sunlight, all of which can push the noise floor
+up. If you get daytime false alerts, raise the threshold rather than assuming the
+detector is broken.
+
 On macOS, startup prints two `objc[...] Class AVFFrameReceiver/AVFAudioReceiver is
 implemented in both ...` warnings, because opencv and av each bundle their own
 copy of libavdevice. Neither library uses those code paths here. The warning is

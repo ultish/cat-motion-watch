@@ -81,7 +81,7 @@ def main() -> None:
     )
     # aiortc logs every SDP line and every RTP packet at DEBUG, which buries the
     # heartbeat that --debug exists to show.
-    for noisy in ("aiortc", "aioice", "av"):
+    for noisy in ("aiortc", "aioice", "av", "urllib3", "charset_normalizer", "asyncio"):
         logging.getLogger(noisy).setLevel(logging.INFO)
 
     try:
