@@ -11,8 +11,12 @@ import os
 import signal
 import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 from urllib.parse import urljoin
 
@@ -21,10 +25,12 @@ import numpy as np
 
 import config
 import notify
+import presence
 import whep
 from config import Config
 from motion import MotionDetector, MotionEvent
-from notify import NtfyNotifier, SnapshotNotifier
+from notify import Alert, NtfyNotifier, SnapshotNotifier, TerminalNotifier
+from presence import PresenceDetector, PresenceEvent
 from watch import build_notifiers, dispatch
 from whep import WhepStream
 
@@ -62,6 +68,9 @@ def check_config_defaults() -> None:
     assert cfg.snapshot_dir == Path("./snapshots"), cfg.snapshot_dir
     assert cfg.motion_cooldown_seconds == 20.0, cfg.motion_cooldown_seconds
     assert cfg.motion_area_fraction == 0.005, cfg.motion_area_fraction
+    assert cfg.presence_absent_timeout_seconds == 300.0, cfg.presence_absent_timeout_seconds
+    assert cfg.presence_check_interval_seconds == 3.0, cfg.presence_check_interval_seconds
+    assert cfg.presence_confidence_threshold == 0.25, cfg.presence_confidence_threshold
     print(f"  defaults: {cfg}")
 
 
@@ -72,6 +81,9 @@ def check_config_parses_strings_to_types() -> None:
         "SNAPSHOT_DIR": "/tmp/shots",
         "MOTION_COOLDOWN_SECONDS": "2.5",
         "MOTION_AREA_FRACTION": "0.01",
+        "PRESENCE_ABSENT_TIMEOUT_SECONDS": "90",
+        "PRESENCE_CHECK_INTERVAL_SECONDS": "1.5",
+        "PRESENCE_CONFIDENCE_THRESHOLD": "0.4",
     }
     with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
         config, "load_dotenv", lambda *a, **k: None
@@ -83,7 +95,18 @@ def check_config_parses_strings_to_types() -> None:
     assert isinstance(cfg.motion_cooldown_seconds, float), type(cfg.motion_cooldown_seconds)
     assert cfg.motion_cooldown_seconds == 2.5, cfg.motion_cooldown_seconds
     assert cfg.motion_area_fraction == 0.01, cfg.motion_area_fraction
+    assert isinstance(cfg.presence_absent_timeout_seconds, float), type(
+        cfg.presence_absent_timeout_seconds
+    )
+    assert cfg.presence_absent_timeout_seconds == 90.0, cfg.presence_absent_timeout_seconds
+    assert cfg.presence_check_interval_seconds == 1.5, cfg.presence_check_interval_seconds
+    assert cfg.presence_confidence_threshold == 0.4, cfg.presence_confidence_threshold
     print(f"  parsed: cooldown={cfg.motion_cooldown_seconds!r} area={cfg.motion_area_fraction!r}")
+    print(
+        f"  parsed: absent_timeout={cfg.presence_absent_timeout_seconds!r}"
+        f" interval={cfg.presence_check_interval_seconds!r}"
+        f" confidence={cfg.presence_confidence_threshold!r}"
+    )
 
 
 def check_detector_fires_on_moving_rectangle() -> None:
@@ -104,6 +127,28 @@ def check_detector_fires_on_moving_rectangle() -> None:
     print(f"  area_fraction={event.area_fraction:.5f} (rectangle covers {drawn_fraction:.5f})")
 
 
+def check_event_frame_is_annotated_without_touching_the_source() -> None:
+    detector = seeded_detector(cooldown_seconds=20.0)
+    source = synthetic_frame(RECT)
+    pristine = source.copy()
+    event = detector.process(source)
+    assert event is not None
+
+    assert (source == pristine).all(), "process() drew on the caller's frame"
+
+    x, y, w, h = event.bbox
+    green = np.array([0, 255, 0], dtype=np.uint8)
+    top_edge = event.frame[y, x : x + w]
+    assert (top_edge == green).all(axis=1).any(), "no green box drawn on the event frame"
+
+    marked = ((event.frame == green).all(axis=2)).sum()
+    assert marked > 2 * (w + h), f"only {marked} green pixels, expected a full outline"
+    assert event.describe() == f"{event.area_fraction:.2%} of frame moved", event.describe()
+
+    print(f"  source frame untouched, event frame carries {marked} green pixels")
+    print(f"  message drops the raw bbox: {event.describe()!r}")
+
+
 def check_cooldown_suppresses_second_event() -> None:
     detector = seeded_detector(cooldown_seconds=20.0)
     first = detector.process(synthetic_frame(RECT))
@@ -120,12 +165,125 @@ def check_cooldown_suppresses_second_event() -> None:
     print(f"  cooldown=0s:  same second frame fired, bbox={fired.bbox}")
 
 
+class FakeClock:
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeModel:
+    def __init__(self, seen: bool) -> None:
+        self.seen = seen
+        self.calls = 0
+
+    def predict(self, frame: np.ndarray, **kwargs: Any) -> list[SimpleNamespace]:
+        self.calls += 1
+        return [SimpleNamespace(boxes=[object()] if self.seen else [])]
+
+
+# Patching the clock and the model from out here keeps the test seam out of
+# PresenceDetector, which takes no injectable clock and loads real weights.
+@contextmanager
+def fake_presence(
+    model: FakeModel,
+    clock: FakeClock,
+    absent_timeout_seconds: float = 300.0,
+    check_interval_seconds: float = 3.0,
+) -> Iterator[PresenceDetector]:
+    with mock.patch.object(presence.time, "monotonic", clock), mock.patch.object(
+        presence, "YOLO", lambda _path: model
+    ):
+        yield PresenceDetector(
+            absent_timeout_seconds=absent_timeout_seconds,
+            check_interval_seconds=check_interval_seconds,
+            confidence_threshold=0.25,
+        )
+
+
+def check_presence_does_not_fire_before_timeout() -> None:
+    clock, model = FakeClock(), FakeModel(seen=False)
+    with fake_presence(model, clock, absent_timeout_seconds=300.0) as detector:
+        clock.advance(299.0)
+        event = detector.process(synthetic_frame())
+
+    assert event is None, f"fired {event} at 299s against a 300s timeout"
+    assert model.calls == 1, model.calls
+    print(f"  299s absent, 300s timeout: returned {event} after {model.calls} inference")
+
+
+def check_presence_fires_once_on_going_absent() -> None:
+    clock, model = FakeClock(), FakeModel(seen=False)
+    with fake_presence(model, clock, absent_timeout_seconds=300.0) as detector:
+        clock.advance(301.0)
+        events = [detector.process(synthetic_frame())]
+        for _ in range(50):
+            clock.advance(10.0)
+            events.append(detector.process(synthetic_frame()))
+
+    fired = [event for event in events if event is not None]
+    assert len(fired) == 1, [event.kind for event in fired]
+    assert events[0] is fired[0], "the event did not come from the timeout-crossing check"
+    assert fired[0].kind == "cat_missing", fired[0].kind
+    assert fired[0].absent_seconds == 301.0, fired[0].absent_seconds
+    assert model.calls == 51, model.calls
+
+    print(f"  {model.calls} absent checks over 801s -> exactly {len(fired)} event")
+    print(f"  {fired[0].title}: {fired[0].describe()}")
+
+
+def check_presence_returns_promptly() -> None:
+    clock, model = FakeClock(), FakeModel(seen=False)
+    with fake_presence(model, clock, absent_timeout_seconds=300.0) as detector:
+        clock.advance(301.0)
+        missing = detector.process(synthetic_frame())
+        assert missing is not None and missing.kind == "cat_missing", missing
+
+        clock.advance(4.0)
+        model.seen = True
+        returned = detector.process(synthetic_frame())
+
+    assert returned is not None, "re-detection did not fire, it waited for another timeout"
+    assert returned.kind == "cat_returned", returned.kind
+    assert returned.absent_seconds == 305.0, returned.absent_seconds
+    assert "5m 05s" in returned.describe(), returned.describe()
+
+    print(f"  {missing.title}: {missing.describe()}")
+    print(f"  4s later, cat seen -> {returned.title}: {returned.describe()}")
+
+
+def check_presence_throttles_inference() -> None:
+    clock, model = FakeClock(), FakeModel(seen=True)
+    start = clock.now
+    with fake_presence(model, clock, check_interval_seconds=3.0) as detector:
+        for tick in range(150):
+            clock.now = start + tick * 0.06
+            detector.process(synthetic_frame())
+
+    elapsed = clock.now - start
+    assert model.calls == 3, model.calls
+    print(f"  150 frames over {elapsed:.2f}s at a 3s interval -> {model.calls} inferences")
+
+
 def synthetic_event() -> MotionEvent:
     return MotionEvent(
         timestamp=datetime(2026, 8, 20, 14, 30, 5),
         frame=synthetic_frame(RECT),
         area_fraction=0.0368,
         bbox=RECT,
+    )
+
+
+def synthetic_presence_event() -> PresenceEvent:
+    return PresenceEvent(
+        timestamp=datetime(2026, 8, 20, 14, 35, 7),
+        frame=synthetic_frame(),
+        kind="cat_missing",
+        absent_seconds=303.0,
     )
 
 
@@ -173,6 +331,33 @@ def check_snapshot_writes_a_readable_jpg() -> None:
         print(f"  cv2.imread round-trip: {reloaded.shape} == {event.frame.shape}")
 
 
+def check_presence_event_satisfies_the_alert_protocol() -> None:
+    alerts: list[Alert] = [synthetic_event(), synthetic_presence_event()]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot_dir = Path(tmp) / "snapshots"
+        notifiers = [
+            TerminalNotifier(),
+            SnapshotNotifier(snapshot_dir),
+            NtfyNotifier(FAKE_TOPIC),
+        ]
+        with mock.patch.object(notify.requests, "put") as put:
+            for alert in alerts:
+                for notifier in notifiers:
+                    notifier.notify(alert)
+        written = sorted(path.name for path in snapshot_dir.glob("*.jpg"))
+
+    assert put.call_count == 2, put.call_count
+    headers = [call.kwargs["headers"] for call in put.call_args_list]
+    assert [header["Title"] for header in headers] == ["Cat motion", "Cat missing"], headers
+    assert [header["Message"] for header in headers] == [a.describe() for a in alerts], headers
+    assert headers[1]["Message"] == "no cat detected for 5m 03s", headers[1]
+    assert written == ["20260820-143005-000000.jpg", "20260820-143507-000000.jpg"], written
+
+    print(f"  one notifier stack, no branching, drove {[type(a).__name__ for a in alerts]}")
+    print(f"  snapshots: {written}")
+
+
 def config_with(ntfy_topic: str | None) -> Config:
     return Config(
         whep_url="https://example.invalid/whep",
@@ -180,6 +365,9 @@ def config_with(ntfy_topic: str | None) -> Config:
         snapshot_dir=Path("/tmp/shots"),
         motion_cooldown_seconds=20.0,
         motion_area_fraction=0.005,
+        presence_absent_timeout_seconds=300.0,
+        presence_check_interval_seconds=3.0,
+        presence_confidence_threshold=0.25,
     )
 
 
@@ -189,7 +377,7 @@ def check_ntfy_absent_without_a_topic() -> None:
 
     assert "NtfyNotifier" not in without, without
     assert "NtfyNotifier" in with_topic, with_topic
-    assert without == ["TerminalNotifier", "MacNotifier", "SnapshotNotifier"], without
+    assert without == ["TerminalNotifier", "SnapshotNotifier"], without
     assert with_topic == [*without, "NtfyNotifier"], with_topic
 
     with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
@@ -204,15 +392,15 @@ def check_ntfy_absent_without_a_topic() -> None:
 
 
 def check_dispatch_survives_a_failing_notifier() -> None:
-    delivered: list[MotionEvent] = []
+    delivered: list[Alert] = []
 
     class Exploding:
-        def notify(self, event: MotionEvent) -> None:
+        def notify(self, alert: Alert) -> None:
             raise RuntimeError("ntfy is down")
 
     class Recording:
-        def notify(self, event: MotionEvent) -> None:
-            delivered.append(event)
+        def notify(self, alert: Alert) -> None:
+            delivered.append(alert)
 
     event = synthetic_event()
     asyncio.run(dispatch([Exploding(), Recording(), Exploding()], event))
@@ -273,9 +461,15 @@ CHECKS = [
     check_config_defaults,
     check_config_parses_strings_to_types,
     check_detector_fires_on_moving_rectangle,
+    check_event_frame_is_annotated_without_touching_the_source,
     check_cooldown_suppresses_second_event,
+    check_presence_does_not_fire_before_timeout,
+    check_presence_fires_once_on_going_absent,
+    check_presence_returns_promptly,
+    check_presence_throttles_inference,
     check_ntfy_builds_the_right_request,
     check_snapshot_writes_a_readable_jpg,
+    check_presence_event_satisfies_the_alert_protocol,
     check_ntfy_absent_without_a_topic,
     check_dispatch_survives_a_failing_notifier,
     check_relative_location_resolves,

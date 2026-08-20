@@ -21,6 +21,10 @@ class MotionEvent:
     area_fraction: float
     bbox: tuple[int, int, int, int]
     label: str | None = None
+    title: str = "Cat motion"
+
+    def describe(self) -> str:
+        return f"{self.area_fraction:.2%} of frame moved"
 
 
 class MotionDetector:
@@ -72,9 +76,14 @@ class MotionDetector:
 
         self._last_event_clock = clock
         x, y, w, h = cv2.boundingRect(largest)
+        # Marking up a copy, not the caller's frame: the presence detector runs
+        # on the same frame later in the watch loop and must see clean pixels,
+        # not a green rectangle YOLO would have to interpret.
+        annotated = frame.copy()
+        cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 0), 3)
         return MotionEvent(
             timestamp=datetime.now(),
-            frame=frame,
+            frame=annotated,
             area_fraction=area_fraction,
             bbox=(int(x), int(y), int(w), int(h)),
         )

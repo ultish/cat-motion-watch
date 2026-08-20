@@ -6,14 +6,15 @@ import logging
 import time
 
 from config import Config
-from motion import MotionDetector, MotionEvent
+from motion import MotionDetector
 from notify import (
-    MacNotifier,
+    Alert,
     Notifier,
     NtfyNotifier,
     SnapshotNotifier,
     TerminalNotifier,
 )
+from presence import PresenceDetector
 from whep import WhepStream
 
 log = logging.getLogger("watch")
@@ -24,7 +25,6 @@ HEARTBEAT_SECONDS = 5.0
 def build_notifiers(config: Config) -> list[Notifier]:
     notifiers: list[Notifier] = [
         TerminalNotifier(),
-        MacNotifier(),
         SnapshotNotifier(config.snapshot_dir),
     ]
     if config.ntfy_topic:
@@ -32,9 +32,9 @@ def build_notifiers(config: Config) -> list[Notifier]:
     return notifiers
 
 
-async def dispatch(notifiers: list[Notifier], event: MotionEvent) -> None:
+async def dispatch(notifiers: list[Notifier], alert: Alert) -> None:
     results = await asyncio.gather(
-        *(asyncio.to_thread(notifier.notify, event) for notifier in notifiers),
+        *(asyncio.to_thread(notifier.notify, alert) for notifier in notifiers),
         return_exceptions=True,
     )
     for notifier, result in zip(notifiers, results):
@@ -46,6 +46,11 @@ async def watch(config: Config) -> None:
     detector = MotionDetector(
         min_area_fraction=config.motion_area_fraction,
         cooldown_seconds=config.motion_cooldown_seconds,
+    )
+    presence = PresenceDetector(
+        absent_timeout_seconds=config.presence_absent_timeout_seconds,
+        check_interval_seconds=config.presence_check_interval_seconds,
+        confidence_threshold=config.presence_confidence_threshold,
     )
     notifiers = build_notifiers(config)
     log.info("notifiers: %s", ", ".join(type(n).__name__ for n in notifiers))
@@ -61,6 +66,15 @@ async def watch(config: Config) -> None:
                     "motion: area=%.5f bbox=%s", event.area_fraction, event.bbox
                 )
                 await dispatch(notifiers, event)
+
+            presence_event = presence.process(frame)
+            if presence_event is not None:
+                log.info(
+                    "presence: %s after %.1fs",
+                    presence_event.kind,
+                    presence_event.absent_seconds,
+                )
+                await dispatch(notifiers, presence_event)
 
             now = time.monotonic()
             if now - last_heartbeat >= HEARTBEAT_SECONDS:

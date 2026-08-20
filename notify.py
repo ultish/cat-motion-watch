@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import logging
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
 import cv2
+import numpy as np
 import requests
-
-from motion import MotionEvent
 
 log = logging.getLogger(__name__)
 
@@ -19,27 +19,29 @@ display notification (item 1 of argv) with title (item 2 of argv)
 end run"""
 
 
+class Alert(Protocol):
+    timestamp: datetime
+    frame: np.ndarray
+    title: str
+
+    def describe(self) -> str: ...
+
+
 class Notifier(Protocol):
-    def notify(self, event: MotionEvent) -> None: ...
-
-
-def _summary(event: MotionEvent) -> str:
-    x, y, w, h = event.bbox
-    return f"{event.area_fraction:.2%} of frame moved at ({x},{y}) {w}x{h}"
+    def notify(self, alert: Alert) -> None: ...
 
 
 class TerminalNotifier:
-    def notify(self, event: MotionEvent) -> None:
-        print(f"[{event.timestamp:%Y-%m-%d %H:%M:%S}] motion: {_summary(event)}")
+    def notify(self, alert: Alert) -> None:
+        print(f"[{alert.timestamp:%Y-%m-%d %H:%M:%S}] {alert.title}: {alert.describe()}")
 
 
+# Kept, but deliberately absent from watch.build_notifiers(). Put `MacNotifier()`
+# back in that list to restore the macOS banners.
 class MacNotifier:
-    def __init__(self, title: str = "Cat motion") -> None:
-        self._title = title
-
-    def notify(self, event: MotionEvent) -> None:
+    def notify(self, alert: Alert) -> None:
         subprocess.run(
-            ["osascript", "-e", _OSASCRIPT, _summary(event), self._title],
+            ["osascript", "-e", _OSASCRIPT, alert.describe(), alert.title],
             check=True,
             capture_output=True,
             timeout=10,
@@ -50,32 +52,31 @@ class SnapshotNotifier:
     def __init__(self, snapshot_dir: Path) -> None:
         self._snapshot_dir = snapshot_dir
 
-    def notify(self, event: MotionEvent) -> None:
+    def notify(self, alert: Alert) -> None:
         self._snapshot_dir.mkdir(parents=True, exist_ok=True)
-        path = self._snapshot_dir / f"{event.timestamp:%Y%m%d-%H%M%S-%f}.jpg"
-        if not cv2.imwrite(str(path), event.frame):
+        path = self._snapshot_dir / f"{alert.timestamp:%Y%m%d-%H%M%S-%f}.jpg"
+        if not cv2.imwrite(str(path), alert.frame):
             raise OSError(f"cv2.imwrite failed for {path}")
         log.info("snapshot written: %s", path)
 
 
 class NtfyNotifier:
-    def __init__(self, topic: str, title: str = "Cat motion") -> None:
+    def __init__(self, topic: str) -> None:
         self._url = f"https://ntfy.sh/{topic}"
-        self._title = title
 
-    def notify(self, event: MotionEvent) -> None:
-        encoded, buffer = cv2.imencode(".jpg", event.frame)
+    def notify(self, alert: Alert) -> None:
+        encoded, buffer = cv2.imencode(".jpg", alert.frame)
         if not encoded:
-            raise OSError("cv2.imencode failed for the motion frame")
+            raise OSError("cv2.imencode failed for the alert frame")
 
         response = requests.put(
             self._url,
             data=buffer.tobytes(),
             headers={
                 "Content-Type": "image/jpeg",
-                "Filename": f"{event.timestamp:%Y%m%d-%H%M%S}.jpg",
-                "Title": self._title,
-                "Message": _summary(event),
+                "Filename": f"{alert.timestamp:%Y%m%d-%H%M%S}.jpg",
+                "Title": alert.title,
+                "Message": alert.describe(),
                 "Tags": "cat",
             },
             timeout=15,
