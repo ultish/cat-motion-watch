@@ -12,6 +12,8 @@ from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription
 
 log = logging.getLogger(__name__)
 
+TRACK_TIMEOUT_SECONDS = 30.0
+
 
 class WhepStream:
     def __init__(self, whep_url: str) -> None:
@@ -75,7 +77,7 @@ class WhepStream:
         await self._pc.setRemoteDescription(
             RTCSessionDescription(sdp=response.text, type="answer")
         )
-        self._track = await track_ready
+        self._track = await asyncio.wait_for(track_ready, timeout=TRACK_TIMEOUT_SECONDS)
         log.info("receiving %s track", self._track.kind)
 
     async def frames(self) -> AsyncIterator[np.ndarray]:
