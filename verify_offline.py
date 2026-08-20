@@ -23,6 +23,7 @@ import whep
 from config import Config
 from motion import MotionDetector, MotionEvent
 from notify import NtfyNotifier, SnapshotNotifier
+from watch import build_notifiers, dispatch
 from whep import WhepStream
 
 JPEG_MAGIC = b"\xff\xd8\xff"
@@ -170,6 +171,53 @@ def check_snapshot_writes_a_readable_jpg() -> None:
         print(f"  cv2.imread round-trip: {reloaded.shape} == {event.frame.shape}")
 
 
+def config_with(ntfy_topic: str | None) -> Config:
+    return Config(
+        whep_url="https://example.invalid/whep",
+        ntfy_topic=ntfy_topic,
+        snapshot_dir=Path("/tmp/shots"),
+        motion_cooldown_seconds=20.0,
+        motion_area_fraction=0.005,
+    )
+
+
+def check_ntfy_absent_without_a_topic() -> None:
+    without = [type(n).__name__ for n in build_notifiers(config_with(None))]
+    with_topic = [type(n).__name__ for n in build_notifiers(config_with(FAKE_TOPIC))]
+
+    assert "NtfyNotifier" not in without, without
+    assert "NtfyNotifier" in with_topic, with_topic
+    assert without == ["TerminalNotifier", "MacNotifier", "SnapshotNotifier"], without
+    assert with_topic == [*without, "NtfyNotifier"], with_topic
+
+    with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+        config, "load_dotenv", lambda *a, **k: None
+    ):
+        assert "NtfyNotifier" not in [
+            type(n).__name__ for n in build_notifiers(Config.from_env())
+        ]
+
+    print(f"  NTFY_TOPIC unset: {without}")
+    print(f"  NTFY_TOPIC set:   {with_topic}")
+
+
+def check_dispatch_survives_a_failing_notifier() -> None:
+    delivered: list[MotionEvent] = []
+
+    class Exploding:
+        def notify(self, event: MotionEvent) -> None:
+            raise RuntimeError("ntfy is down")
+
+    class Recording:
+        def notify(self, event: MotionEvent) -> None:
+            delivered.append(event)
+
+    event = synthetic_event()
+    asyncio.run(dispatch([Exploding(), Recording(), Exploding()], event))
+    assert delivered == [event], delivered
+    print(f"  2 of 3 notifiers raised, the third still delivered {len(delivered)} event")
+
+
 def check_relative_location_resolves() -> None:
     endpoint = "https://spr.pawshotel.au/sd24/whep"
     resolved = urljoin(endpoint, "/sd24/whep/8f3a9c21-d7e6-4b05-9a11-000000000000")
@@ -202,6 +250,8 @@ CHECKS = [
     check_cooldown_suppresses_second_event,
     check_ntfy_builds_the_right_request,
     check_snapshot_writes_a_readable_jpg,
+    check_ntfy_absent_without_a_topic,
+    check_dispatch_survives_a_failing_notifier,
     check_relative_location_resolves,
     check_close_is_idempotent_and_survives_a_failing_delete,
 ]
