@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -11,7 +12,9 @@ import numpy as np
 # and notification and fill it in. Nothing implements that today.
 
 
-@dataclass(frozen=True)
+# eq=False keeps identity comparison: the default __eq__ would compare the numpy
+# frames elementwise and raise on the ambiguous truth value.
+@dataclass(frozen=True, eq=False)
 class MotionEvent:
     timestamp: datetime
     frame: np.ndarray
@@ -34,7 +37,7 @@ class MotionDetector:
         self._cooldown_seconds = cooldown_seconds
         self._alpha = alpha
         self._reference: np.ndarray | None = None
-        self._last_event_at: datetime | None = None
+        self._last_event_clock: float | None = None
 
     def process(self, frame: np.ndarray) -> MotionEvent | None:
         gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (21, 21), 0)
@@ -60,15 +63,17 @@ class MotionDetector:
         if area_fraction < self._min_area_fraction:
             return None
 
-        now = datetime.now()
-        if self._last_event_at is not None:
-            if (now - self._last_event_at).total_seconds() < self._cooldown_seconds:
+        # The cooldown runs off the monotonic clock, not the wall clock, so a
+        # laptop waking from sleep or an NTP step cannot stretch or collapse it.
+        clock = time.monotonic()
+        if self._last_event_clock is not None:
+            if clock - self._last_event_clock < self._cooldown_seconds:
                 return None
 
-        self._last_event_at = now
+        self._last_event_clock = clock
         x, y, w, h = cv2.boundingRect(largest)
         return MotionEvent(
-            timestamp=now,
+            timestamp=datetime.now(),
             frame=frame,
             area_fraction=area_fraction,
             bbox=(int(x), int(y), int(w), int(h)),
