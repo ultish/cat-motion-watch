@@ -1,6 +1,10 @@
 aiortc==1.15.0
 av==17.1.0
-opencv-python-headless==5.0.0.93
+# ultralytics depends on opencv-python, which owns the same cv2/ directory as
+# opencv-python-headless. Pinning both installs both, and the non-headless build
+# is the one that ends up in place, so the pin names what is actually there.
+opencv-python==5.0.0.93
+ultralytics==8.4.10
 numpy==2.5.2
 requests==2.34.2
 python-dotenv==1.2.3
