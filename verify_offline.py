@@ -30,7 +30,16 @@ import ptz
 import watch as watch_module
 import whep
 from config import Config
+from framediff import largest_change, mask_overlay, prepare
 from motion import MotionDetector, MotionEvent
+from occupancy import (
+    BaselineSet,
+    OccupancyError,
+    OccupancySweeper,
+    SweepResult,
+    baseline_path,
+    load_baselines,
+)
 from ptz import PtzClient, PtzError
 from notify import (
     Alert,
@@ -641,6 +650,119 @@ def check_ptz_rejects_bad_direction_and_failed_login() -> None:
     print("  unknown direction raises locally; failed login raises PtzError")
 
 
+def textured_frame() -> np.ndarray:
+    """A frame with real structure in it, not a flat fill.
+
+    A flat background makes the occupancy diff look better than it is: anything
+    at all stands out against it. Wood grain, pegboard holes and mesh are what
+    this camera actually sees, so the check runs against noise of that order.
+    """
+    rng = np.random.default_rng(20260821)
+    frame = rng.integers(60, 180, (FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
+    return cv2.GaussianBlur(frame, (9, 9), 0)
+
+
+def _sweeper_over(baseline: np.ndarray, min_area_fraction: float = 0.005):
+    grays = {p: mask_overlay(prepare(baseline)) for p in ptz.SWEEP_ORDER}
+    return OccupancySweeper(
+        ptz=mock.Mock(), baselines=BaselineSet(grays=grays),
+        min_area_fraction=min_area_fraction,
+    )
+
+
+def check_occupancy_tells_a_matching_frame_from_a_changed_one() -> None:
+    baseline = textured_frame()
+    sweeper = _sweeper_over(baseline)
+
+    # A JPEG round trip is what a real baseline goes through on its way to disk,
+    # so the "unchanged" case has to survive that loss, not just compare a frame
+    # against itself in memory.
+    encoded = cv2.imdecode(
+        np.frombuffer(cv2.imencode(".jpg", baseline)[1].tobytes(), dtype=np.uint8),
+        cv2.IMREAD_COLOR,
+    )
+
+    occupied_frame = baseline.copy()
+    occupied_frame[300:450, 500:700] = 20
+
+    unchanged = sweeper.check_frame("home", encoded)
+    changed = sweeper.check_frame("home", occupied_frame)
+
+    assert not unchanged.occupied, f"a baseline round trip read as occupied: {unchanged}"
+    assert changed.occupied, f"a 150x200 dark patch read as empty: {changed}"
+    assert changed.area_fraction > unchanged.area_fraction * 10 + 0.004, (
+        unchanged.area_fraction, changed.area_fraction,
+    )
+    print(f"  baseline through JPEG: {unchanged.area_fraction:.5f} -> occupied={unchanged.occupied}")
+    print(f"  200x150 patch added:   {changed.area_fraction:.5f} -> occupied={changed.occupied}")
+
+
+def check_occupancy_ignores_the_burnt_in_timestamp() -> None:
+    baseline = textured_frame()
+    sweeper = _sweeper_over(baseline)
+
+    # The camera burns a clock into the top-left corner. Against a baseline shot
+    # hours earlier every digit differs at once, so without the mask this frame
+    # would report the enclosure occupied every single sweep, forever.
+    ticked = baseline.copy()
+    ticked[0:34, 8:460] = 255
+
+    check = sweeper.check_frame("home", ticked)
+    unmasked = largest_change(prepare(ticked), prepare(baseline))
+
+    assert not check.occupied, f"the clock overlay read as a cat: {check}"
+    assert check.area_fraction == 0.0, check.area_fraction
+    assert unmasked is not None and unmasked.area_fraction >= 0.005, unmasked
+    print(f"  whole clock band changed: masked {check.area_fraction:.5f} (occupied="
+          f"{check.occupied}), unmasked would have been {unmasked.area_fraction:.5f}")
+
+
+def check_sweep_result_reports_where_she_was_found() -> None:
+    baseline = textured_frame()
+    sweeper = _sweeper_over(baseline)
+
+    frames = {position: baseline.copy() for position in ptz.SWEEP_ORDER}
+    frames["down2"][300:450, 500:700] = 20
+    checks = tuple(sweeper.check_frame(p, f) for p, f in frames.items())
+    found = SweepResult(checks=checks, complete=True)
+    empty = SweepResult(
+        checks=tuple(sweeper.check_frame(p, baseline.copy()) for p in ptz.SWEEP_ORDER),
+        complete=True,
+    )
+
+    assert found.seen and found.occupied_positions == ("down2",), found.occupied_positions
+    assert not empty.seen, empty.describe()
+    assert found.best_frame is frames["down2"], "the alert frame is not the one she is in"
+    print(f"  cat composited at down2 only -> seen={found.seen} at {found.occupied_positions}")
+    print(f"  all six matching baseline    -> seen={empty.seen} ({empty.describe()})")
+
+
+def check_baselines_load_and_report_what_is_missing() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "baselines"
+        assert load_baselines(directory).missing == ptz.SWEEP_ORDER, "an absent dir looked complete"
+
+        directory.mkdir(parents=True)
+        for position in ("home", "up1", "down1"):
+            cv2.imwrite(str(baseline_path(directory, position)), textured_frame())
+        partial = load_baselines(directory)
+
+        assert not partial.complete, partial.missing
+        assert partial.missing == ("down2", "left1", "right1"), partial.missing
+        try:
+            OccupancySweeper(mock.Mock(), partial, min_area_fraction=0.005)
+        except OccupancyError as error:
+            assert "down2" in str(error), error
+        else:
+            raise AssertionError("a sweeper was built on an incomplete baseline set")
+
+        for position in partial.missing:
+            cv2.imwrite(str(baseline_path(directory, position)), textured_frame())
+        assert load_baselines(directory).complete, load_baselines(directory).missing
+
+    print("  empty dir -> all 6 missing; 3 of 6 -> refuses to build a sweeper; 6 of 6 -> complete")
+
+
 def _recording_client() -> tuple[PtzClient, list[str]]:
     """A client whose move() records the direction instead of sending it."""
     issued: list[str] = []
@@ -835,6 +957,10 @@ CHECKS = [
     check_dispatch_survives_a_failing_notifier,
     check_ptz_login_then_move,
     check_ptz_rejects_bad_direction_and_failed_login,
+    check_occupancy_tells_a_matching_frame_from_a_changed_one,
+    check_occupancy_ignores_the_burnt_in_timestamp,
+    check_sweep_result_reports_where_she_was_found,
+    check_baselines_load_and_report_what_is_missing,
     check_goto_issues_the_exact_inverse_tap_sequence,
     check_goto_refuses_a_position_off_the_calibrated_table,
     check_frames_ends_cleanly_when_the_track_drops,
