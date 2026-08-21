@@ -1,16 +1,13 @@
 # cat-motion-watch
 
 Watches a MediaMTX WHEP stream of the cat's enclosure and alerts on motion and
-on the cat going missing. Every alert prints to the terminal, saves a JPEG
-snapshot, and optionally pushes to your phone via ntfy and to a private web
-history.
+on the view changing. Every alert prints to the terminal, saves a JPEG snapshot,
+and optionally pushes to your phone via ntfy and to a private web history.
 
-Presence works by sweeping the camera through six calibrated positions every few
-minutes and comparing each view against a stored photo of that view with the
-enclosure empty. **It does nothing until you run `python capture_baselines.py`
-yourself at a moment the enclosure is genuinely empty.** Read **Presence** before
-running that command; running it with the cat inside is worse than not running it
-at all.
+The second signal is **not presence detection**, and the difference matters. It
+answers "does the picture still look like the picture we last anchored on", not
+"is the cat there". Read **View matching** for what it can and cannot tell you.
+There is nothing to set up: it anchors on whatever is in frame when it starts.
 
 ## Install
 
@@ -22,8 +19,8 @@ pip install -r requirements.txt
 
 This is a small install now. A clean virtualenv built from `requirements.txt`
 measures 239 MB. It used to be 1.2 GB, because presence detection ran on
-`ultralytics`, which pulls in PyTorch. That is gone; see **Presence** below for
-why. opencv is back to the headless build, since nothing here opens a window.
+`ultralytics`, which pulls in PyTorch. That is gone; see **Why not YOLO** below
+for why. opencv is back to the headless build, since nothing here opens a window.
 
 ## Configure
 
@@ -53,51 +50,121 @@ down cleanly.
 
 Move the camera with `python ptz.py` — see **PTZ** below.
 
-## Presence
+## View matching
 
-Presence asks one question every few minutes: does the enclosure look any
-different from how it looks when she is not in it?
+### What this signal actually claims
 
-A sweep drives the camera through all six calibrated positions, grabs one settled
-frame at each, and compares it against `baselines/<position>.jpg`, a photo of that
-same view with the enclosure empty. A position counts as occupied when the changed
-region is both **big enough** and **solid enough**: bigger than
-`PRESENCE_OCCUPANCY_AREA_FRACTION` of the frame, and filling at least
-`PRESENCE_OCCUPANCY_MIN_SOLIDITY` of the convex hull drawn around it. If any
-position is occupied, she has been found. If no sweep finds her anywhere for
-`PRESENCE_ABSENT_TIMEOUT_SECONDS`, you get a "Cat missing" alert.
+It says **"the view differs from the one we last confirmed"**. It does not say
+the cat is missing, and the alert wording deliberately never uses that word.
 
-Both, not either, because area alone cannot survive the camera creep below. A
-frame that has merely shifted differs from its baseline over a far wider area
-than a cat does, so area alone reads every position as occupied and the missing
-alert can never fire. What tells them apart is shape: a cat is one filled blob,
-while misregistration is a sprawl of edge ghosts that fills little of the hull
-around it. See the creep section for the measured numbers and for what this
-still does not fix.
+A "differs" alert can mean she left. It can equally mean she moved to a different
+visible spot, that a blanket was folded, that a bowl was moved, or that the light
+changed. Nothing here distinguishes those. If you want to know where she is, look
+at the attached photo; the alert is a reason to look, not an answer.
 
-This cannot tell a cat from any other new object, and it does not try to. Nothing
-changing at any of six known-good angles for a quarter of an hour is a good
-enough reason to go and look, which is the feature actually being asked for.
+This is a weaker signal than the presence detection it replaces, and it was
+adopted knowing that. What it has going for it is that it can actually be
+computed. See **Why not empty-enclosure baselines** below.
 
-### You have to capture the baselines yourself
+### How it works
 
-```
-python capture_baselines.py          # writes baselines/*.jpg
-python capture_baselines.py --check  # sweeps and prints diffs, writes nothing
-```
+One frozen reference frame, `BASELINE_PATH`, and two questions asked of every
+frame against it.
 
-Run it **only at a moment you have confirmed the enclosure is empty**, such as
-during a cleaning break. Every frame it saves becomes the definition of "nothing
-here". Run it with the cat inside and you teach the detector that her presence is
-the normal state, after which the missing alert can never fire and you get no
-warning that anything is wrong.
+**Has the camera moved?** Measured as the *total* changed area of the frame, and
+compared to `VIEW_REPOSITION_FRACTION`. It has to hold for
+`VIEW_REPOSITION_HOLD_SECONDS`, so a single spike is ignored. A cat crossing the
+frame is over in a second or two; a camera that has been repointed differs from
+its old reference for as long as it stays there, and that persistence is as much
+of the test as the magnitude is.
 
-Until all six files exist, `watch.py` says so once at startup and skips presence
-entirely. It does not guess. Motion detection is unaffected either way.
+**Does the view still match?** Measured as the *largest single* changed region,
+against `VIEW_DIFFERS_AREA_FRACTION`, and sustained for
+`VIEW_DIFFERS_HOLD_SECONDS` before it fires. It fires once on the transition,
+never per frame, and fires again when the view goes back to matching.
+
+Two different measures because they are two different questions. One object
+arriving or leaving is one blob, so the largest region is the right measure of
+it. A camera move lands the whole scene somewhere new, but the enclosure's
+shelves and mullions cut that difference into many contours, so the largest one
+is only an unpredictable slice of it. Measured on this camera on 2026-08-21, six
+real one-tap repositions span **13.7% to 71.9%** by largest blob and **38.6% to
+67.2%** by total area. The 13.7% frame is a real reposition that no
+largest-blob threshold could catch without also catching the cat.
+
+### Settling and rebaselining
+
+Once a reposition is detected, a quiet period of `VIEW_SETTLE_SECONDS` has to
+elapse before anything is adopted. Any further reposition-sized change restarts
+it, because someone may still be adjusting the camera.
+
+Settling is measured against a **recent frame, not against the baseline**. This
+is the part that is easy to get wrong. A camera parked somewhere new differs from
+its old baseline permanently, so "wait until it stops differing from the
+baseline" is a timer that resets forever and never fires. What settling actually
+asks is whether the picture has stopped changing, which is a question about
+recent frames.
+
+When it settles, the current frame becomes the new baseline, is written to
+`BASELINE_PATH`, and you get a **"Camera view reset"** alert with that exact
+photo attached. That notification is not optional decoration: it is the only way
+to know when and to what the app re-anchored, and without it a "differs" alert
+later would be uninterpretable.
+
+The file is written encode-then-rename, so it is always either one complete frame
+or the previous one, and it is reloaded on restart. A restart does not
+rebaseline, and does not re-alert.
+
+Motion detection is switched off while the camera is being repointed, since a
+reposition makes most of the frame differ and would otherwise arrive as a burst
+of "Cat motion" alerts.
+
+### Where the thresholds come from
+
+Measured on this camera on 2026-08-21, against real frames:
+
+| What | Total changed area | Source |
+|---|---|---|
+| Untouched camera, cat asleep | up to **0.07%** | 2278 consecutive live frames |
+| Cat-sized movement | up to **8%** | today's real motion events |
+| Smallest real one-tap reposition | **38.6%** | live, third party moved it |
+| Other real one-tap repositions | 55.7% to 67.2% | five stored position pairs |
+| Live reposition, mid-slew peak | up to **93%** | live recordings |
+
+`VIEW_REPOSITION_FRACTION` defaults to **0.25**. That is 1.5x below the smallest
+real reposition measured and over 3x above the largest real cat-sized change, on
+a gap that spans a factor of five. It is a floor with margin on both sides, not a
+round number.
+
+`config.py` **refuses** a value at or below 0.10 rather than merely warning. A
+threshold inside the cat's range would rebaseline every time she crossed the
+frame, silently anchoring onto a moving cat and destroying the signal.
+
+### Why not empty-enclosure baselines
+
+The previous design swept the camera through six calibrated positions and
+compared each against a stored photo of that position with the enclosure empty.
+It was deleted, not fixed.
+
+Its premise was a photo that cannot be taken. Pepper is boarding continuously for
+two months, so there is no moment in that window when the enclosure is empty to
+photograph. Everything built on top of it, the drift correction and the solidity
+gate, was an attempt to rescue a detector whose one required input does not
+exist. Do not rebuild it.
+
+It had a second, independent problem that this design absorbs rather than fights.
+The camera has no absolute positioning, `home` is a no-op (see **PTZ**), and it
+does not return to the same framing after a sweep: measured at about 35px of
+rightward creep per sweep, which is larger than the signal being looked for. On
+top of that, **anyone can move this camera at any time**: staff, or any viewer
+of the public `/my-camera/` page. Two snapshots from 2026-08-20, at 21:13:20 and
+21:14:24, are of visibly different framings, and no code in this repo could move
+the camera on that date. There is no framing to hold, so this design stops trying
+to hold one.
 
 ### Why not YOLO
 
-Presence used to be YOLOv8n on every frame. It was removed, not disabled, because
+The second signal used to be YOLOv8n on every frame. It was removed, not disabled, because
 it cannot detect this cat at all. Verified live twice, once at night on infrared
 and once in daylight on colour: confidence 0.006 to 0.038, against 0.78 on a
 plain control photo of the same cat.
@@ -120,96 +187,18 @@ run `python ptz.py home` anyway.
 **Taps are relative nudges that can silently hit a stop.** There is no absolute
 positioning and nothing reports where the head is pointing. A tap into a
 mechanical limit still answers `{"ok": true}` and does not move: a third `down`
-tap from home returns a frame identical to the second. So position is tracked as
-an integer `(pan, tilt)` tap offset in `ptz.py`, and only these six positions are
-known safe:
+tap from home returns a frame identical to the second. So there is no way to ask
+where the camera is aimed, and no way to confirm a nudge did anything except by
+looking at the picture.
 
-| Position | Taps from home | What it shows |
-|---|---|---|
-| `home` | none | default framing |
-| `up1` | 1x up | closer view of the window perch |
-| `down1` | 1x down | floor bed/drawer area |
-| `down2` | 2x down | full floor: litter box and food/water bowls |
-| `left1` | 1x left | left-panned window view |
-| `right1` | 1x right | right-panned window view |
+**Nothing in this repo moves the camera.** `ptz.py` is a manual tool, for you to
+nudge the framing by hand. `watch.py` only ever watches. It used to sweep; see
+**Why not empty-enclosure baselines**.
 
-`PtzClient.goto("down2")` walks the delta from wherever the counter says the head
-is. A name outside that table raises before any tap is sent. Do not add a seventh
-entry without moving the real camera and looking at what comes back.
-
-The tracked offset assumes the camera is at home when the process starts. A
-manual `python ptz.py left` between runs invalidates that until you undo it.
-
-### The camera creeps, and it has not been solved
-
-Measured on 2026-08-21 across two consecutive sweeps: every position came back
-about **35 px to the right** of where the previous sweep saw it, even though the
-sweep's taps net to exactly zero on both axes. Over two sweeps the drift totalled
-78 px. One pan tap is roughly 125 to 183 px, so the error is a fraction of a tap
-and cannot be corrected by tapping.
-
-This matters because it lands directly on the occupancy check. A framing shift of
-that size scores 0.13 to 0.18 against a stored baseline, while a cat-sized object
-composited into a frame scores 0.030. **The drift is larger than the signal.**
-Left alone, every position reads "occupied" on every sweep, and the missing alert
-never fires.
-
-`SweepResult.all_occupied` catches the symptom, since one cat cannot be at six
-positions at once, and `watch.py` logs a warning telling you to recapture. That
-turns a silent failure into a loud one. It does not fix it.
-
-Confirmed on real baselines the same day they were captured. The first live sweep
-after capture read OCCUPIED at all six positions: home 6.15%, up1 11.38%, down1
-4.76%, down2 4.80%, left1 19.87%, right1 12.24%, against a 0.5% threshold.
-
-### The solidity gate, and what it does not do
-
-`PRESENCE_OCCUPANCY_MIN_SOLIDITY` is the answer to that, and it is a partial one.
-It does not align anything and does not reduce the drift by a pixel. It only
-stops most drift being *read* as a cat, by asking a second question about the
-changed region's shape rather than its size.
-
-Measured 2026-08-21 against the real baselines, as contour area over convex hull
-area:
-
-| What | Solidity | Samples |
-|---|---|---|
-| Pure 5 to 35px shift | 0.26 to 0.77 | 30 |
-| Pure 58 to 120px shift | 0.54 to 0.79 | 24 |
-| Three real drifted sweeps, 15:17 to 15:33 | 0.45 to 0.85 | 18 positions |
-| Composited cat-sized object | 0.82 to 0.99 | 18 |
-| Real cat-sized movement, camera held still | 0.70 to 0.98 | 89 frames |
-
-At the shipped 0.85, 17 of those 18 real drifted positions read empty. **The
-eighteenth did not**: a `left1` frame that had drifted so far it differed from its
-baseline over 79% of the frame scored 0.852 and read OCCUPIED. That is the honest
-limit of this approach. Past roughly half the frame, the two views barely overlap,
-whole objects displace rather than ghosting at their edges, and the blob is solid
-again. The gate works in the moderate-drift regime the morning sweep sat in and
-gives up in the gross one.
-
-One occupied position is enough to make `SweepResult.seen` true, so that single
-outlier is enough to suppress a missing alert for that sweep. If you want this
-airtight, the obvious next guard is an **upper** bound on area: nothing covering
-half the frame is a cat, and every real cat-sized blob measured sat under 5%.
-That was left out deliberately rather than forgotten, so that the gate shipped as
-one idea that could be judged on its own numbers.
-
-Note what changed operationally. Drift used to announce itself through
-`all_occupied`, six hits at once. Now drift mostly reads as *nothing* occupied, so
-it announces itself as spurious "Cat missing" alerts instead, whose wording
-("no change from the empty baseline at any position") is misleading: there is
-enormous change, it is just not solid. The sweep log carries both numbers per
-position now, so `sweep: home=64.57%/sol0.72 ...` tells you which case you are in
-at a glance. Six positions all reading tens of percent means recapture, not a
-missing cat.
-
-Aligning each frame to its baseline by template matching before diffing was
-tried: it cuts the error from 0.177 to about 0.055, confidently (match peak 0.90
-to 0.97), but that is still above the cat signal, and this lens has enough barrel
-distortion that a pan is not a pure translation. **Whoever picks this up next
-should still start here.** The solidity gate buys time; it does not remove the
-need for alignment, and it cannot survive the drift growing without bound.
+**Other people move it too.** Staff, and any viewer of the public `/my-camera/`
+page, can repoint it whenever they like, and they do: it was repositioned three
+times in the hour of 2026-08-21 17:00 alone, observed live and by nobody here.
+This is why the app adopts the current view instead of defending a chosen one.
 
 The enclosure camera is `sd24`. Video is the WHEP stream on
 `https://spr.pawshotel.au/sd24/whep`. Pan/tilt is a different host: the WordPress
@@ -243,9 +232,9 @@ Env (gitignored `.env`; see `.env.example`):
 
 - `PTZ_ORIGIN` default `https://sprlive.pawshotel.au`
 - `PTZ_CAM_ID` default `sd24`
-- `PTZ_USERNAME` / `PTZ_PASSWORD` must be set together. Leave both blank to
-  disable, which also disables presence sweeps. `watch.py` now does move the
-  camera, once per `PRESENCE_SWEEP_INTERVAL_SECONDS`.
+- `PTZ_USERNAME` / `PTZ_PASSWORD` must be set together. They are only ever read
+  by `ptz.py`, the manual CLI. `watch.py` does not use them and never moves the
+  camera, so leaving both blank costs you nothing but the CLI.
 
 The nonce is session-scoped and is not a secret to store. The site runs Limit
 Login Attempts Reloaded (`llar_login_flow` cookie), so do not hammer failed
@@ -257,11 +246,23 @@ in `verify_offline.py`. Config redacts `ptz_password` in `repr()`.
 
 ## Checks
 
-`python verify_offline.py` exercises the config parsing, detector, notifiers and
-session teardown without touching the network or publishing to a real ntfy topic.
+`python verify_offline.py` exercises the config parsing, detectors, view
+matching, notifiers and session teardown without touching the network or
+publishing to a real ntfy topic. 26 checks.
+
+The view-matching checks run against `enclosure_frame()`, not `textured_frame()`.
+That is not a style preference. `textured_frame()` is blurred noise, and blurred
+noise shifted sideways still matches itself, so a reposition modelled through it
+measures 0.00% and every threshold in this app would look correct no matter what
+it was set to. `enclosure_frame()` has structure at the scale the real enclosure
+has it. If you add a check about the camera moving, use that one.
 
 `history-worker/verify.sh` boots a local Worker against Miniflare R2 and checks
-ingest, auth, the history page, and retention. No Cloudflare login required.
+ingest, auth, the history page, retention, and that the view alert kinds
+round-trip. No Cloudflare login required.
+
+Neither harness moves the camera, and neither needs it to be pointed anywhere in
+particular.
 
 ## Known limits
 
@@ -273,15 +274,29 @@ person entered".
 Object detection is not the follow-up here. It was tried and removed; see
 **Why not YOLO**.
 
-Presence detection is wired up and verified mechanically, but has never produced
-a real alert, because that needs baselines captured while the enclosure is
-actually empty and that moment has not happened yet. The camera creep described
-under **PTZ** is an open problem that has to be solved before the alerts can be
-trusted.
+View matching cannot tell you why the view changed. "Differs from last known
+view" covers the cat leaving, the cat moving to another visible spot, and a
+blanket being folded, and it has no way to rank them. Read it as a reason to look
+at the photo, never as "the cat is gone".
 
-Motion detection is skipped for the roughly 25 seconds each sweep takes. The
-picture is being slewed on purpose during that window, so there is nothing there
-worth detecting, but a real event that happens mid-sweep will be missed.
+A reposition still costs one false "Cat motion" alert at its leading edge. Motion
+detection is suppressed only once the reposition has been *confirmed*, which by
+design takes `VIEW_REPOSITION_HOLD_SECONDS`, and the motion detector fires within
+the first frames of the slew. The 20-second motion cooldown holds it to one. This
+was left alone rather than fixed by delaying motion detection, which would slow
+down every real alert to tidy up a rare one.
+
+If a reposition leaves the camera pointed somewhere useless, the app will anchor
+on that view and keep comparing against it. Nothing here detects a bad framing
+and nothing here moves the camera to recover one; that is deliberate and out of
+scope. Fix it by hand with `python ptz.py`, and the app will re-anchor on its
+own once the picture settles.
+
+Nothing detects the case where the view is repointed and then repointed *back*
+within the settle window. The timer restarts on each move, so it re-anchors on
+wherever the picture actually came to rest, which is the intended behaviour, but
+you get one "Camera view reset" alert for what a person would call no net
+change.
 
 For the first second or two of every run, aiortc logs a burst of `H264Decoder()
 failed to decode, skipping package` warnings. This is normal. A WHEP subscriber
