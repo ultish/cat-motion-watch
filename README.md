@@ -50,6 +50,81 @@ down cleanly.
 
 Move the camera with `python ptz.py` — see **PTZ** below.
 
+## Hardware decoding (optional, off by default)
+
+Turning h264 into numpy arrays is nearly all of this app's CPU. On hana-server,
+the Linux box that runs it, `watch.py` sits at 194% of one core, 49% of a
+four-core machine, and does almost nothing else. That is not a problem there:
+the package measures 48°C and never throttles. It is just more CPU than the job
+deserves.
+
+On a Linux box with an Intel or AMD GPU, VAAPI can do that decode on the GPU
+instead. Set `VAAPI_DEVICE` to the render node to turn it on. Leave it unset,
+which is the default, and not one line of behaviour changes: `watch.py` never
+calls into any of this, and aiortc's decoder is left exactly as it ships.
+
+**Leave it unset everywhere except a box you have deliberately prepared.** It
+does nothing on macOS, and nothing on a Linux box whose `av` came from the PyPI
+wheel, because that wheel is built with CUDA and without VAAPI. Both of those,
+and a missing device, and a device this process has no permission to open, are
+each one warning at startup naming the specific reason, after which the app runs
+on software decode exactly as it always has. There is no configuration of this
+setting that stops the cat being watched.
+
+### Making a box capable
+
+Four one-time steps, all on the box itself.
+
+1. Install the ffmpeg development libraries:
+
+   ```
+   sudo apt install libavcodec-dev libavdevice-dev libavfilter-dev \
+                    libavformat-dev libavutil-dev libswresample-dev libswscale-dev
+   ```
+
+2. Rebuild `av` from source against them. This is a recompile of the pinned
+   version, not an upgrade, and it takes about two minutes:
+
+   ```
+   pip install --no-binary av --force-reinstall av==17.1.0
+   ```
+
+   Confirm it took: `python -c "from av.codec.hwaccel import hwdevices_available;
+   print(hwdevices_available())"` must list `vaapi`. The PyPI wheel lists
+   `cuda` but not `vaapi`, which is the whole reason for this step.
+
+3. Give the process permission to open the render node. It is normally
+   `root:render` and mode 660, so the user needs that group:
+
+   ```
+   sudo usermod -aG render $USER
+   ```
+
+   Then log in again. Under systemd, add `SupplementaryGroups=render` to the
+   unit instead and reload. Skipping this is the easiest way to get this wrong,
+   because libva reports being unable to open the node as a bare
+   `Invalid argument`.
+
+4. Set `VAAPI_DEVICE=/dev/dri/renderD128` in `.env`, matching whatever
+   `ls /dev/dri/` actually shows.
+
+Startup then logs `decoding h264 on the GPU, via VAAPI on /dev/dri/renderD128`.
+Anything else is the warning, and software decode.
+
+### What this is not
+
+It is not a fix for anything. Nothing here was slow, dropping frames, or
+overheating; `--debug` reports a steady 14.9 fps on software decode, which is
+the rate the camera sends. This only exists to hand work to a chip that is
+sitting idle anyway.
+
+The saving on hana-server has **not been measured**, because nothing there is
+in the `render` group yet and that needs a password this project's tooling does
+not have. Until someone runs step 3 and measures it the same way the 194%
+above was measured, treat the benefit as unquantified. Everything else in this
+section is confirmed on that box: `av` is rebuilt with VAAPI, and the fallback
+path is verified against the live camera.
+
 ## View matching
 
 ### What this signal actually claims

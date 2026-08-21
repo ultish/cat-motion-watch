@@ -12,6 +12,7 @@ should still watch the cat.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,20 +22,18 @@ from av.codec.hwaccel import HWAccel, hwdevices_available
 
 log = logging.getLogger(__name__)
 
+REBUILD_HINT = (
+    "The PyPI wheel is built without VAAPI. Install the ffmpeg dev libraries, "
+    f"then rebuild av against them: pip install --no-binary av "
+    f"--force-reinstall av=={av.__version__}"
+)
+
 
 def _hw_context(device: str) -> av.CodecContext:
     return av.CodecContext.create(
         "h264",
         "r",
         hwaccel=HWAccel("vaapi", device=device, allow_software_fallback=True),
-    )
-
-
-def _rebuild_hint() -> str:
-    return (
-        "The PyPI wheel is built without VAAPI. Install the ffmpeg dev libraries, "
-        "then rebuild av against them: pip install --no-binary av "
-        f"--force-reinstall av=={av.__version__}"
     )
 
 
@@ -49,13 +48,24 @@ def _rejection(device: str) -> str | None:
         return (
             f"av {av.__version__} was built without VAAPI "
             f"(the hardware it can reach: {', '.join(available) or 'none'}). "
-            + _rebuild_hint()
+            + REBUILD_HINT
         )
 
     if not Path(device).exists():
         return (
             "there is no such device on this machine "
             "(expected a render node like /dev/dri/renderD128)"
+        )
+
+    # Worth its own branch because libva reports being unable to open the node
+    # as a bare EINVAL, which reads like a broken device rather than the group
+    # membership it usually is.
+    if not os.access(device, os.R_OK | os.W_OK):
+        return (
+            f"this process cannot open it (running as uid {os.getuid()}). A render "
+            "node is normally root:render, so the user needs to be in that group: "
+            "sudo usermod -aG render $USER, then log in again. Under systemd, add "
+            "SupplementaryGroups=render to the unit"
         )
 
     try:
@@ -69,7 +79,7 @@ def _rejection(device: str) -> str | None:
     if not context.is_hwaccel:
         return (
             f"av {av.__version__} can reach VAAPI but has no VAAPI h264 decoder. "
-            + _rebuild_hint()
+            + REBUILD_HINT
         )
 
     return None

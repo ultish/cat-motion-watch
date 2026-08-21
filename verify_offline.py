@@ -966,15 +966,19 @@ def check_hardware_decode_falls_back_instead_of_crashing() -> None:
 
     Which branch a given machine takes depends on how its `av` was built, so
     this asserts on the outcome and prints the reason rather than pinning the
-    reason. A Mac takes the "built without VAAPI" branch for all three.
+    reason. A Mac takes the "built without VAAPI" branch for every case.
     """
     before = current_decoder_init()
     with tempfile.TemporaryDirectory() as tmp:
         not_a_device = Path(tmp) / "renderD128"
         not_a_device.write_bytes(b"")
+        unopenable = Path(tmp) / "renderD129"
+        unopenable.write_bytes(b"")
+        unopenable.chmod(0o000)
         cases = {
             "missing device": "/dev/dri/renderD_nope",
             "not a render node": str(not_a_device),
+            "cannot be opened": str(unopenable),
             "a directory": tmp,
         }
         for name, device in cases.items():
@@ -992,7 +996,7 @@ def check_hardware_decode_falls_back_instead_of_crashing() -> None:
     source = synthetic_frame(RECT)
     decoded = decode_one(decoder, h264_bitstream(source))
     assert decoded.shape == source.shape, (decoded.shape, source.shape)
-    print(f"  after all three, software decode still returns a {decoded.shape} frame")
+    print(f"  after all of them, software decode still returns a {decoded.shape} frame")
 
 
 def check_relative_location_resolves() -> None:
