@@ -734,6 +734,44 @@ def textured_frame() -> np.ndarray:
     return cv2.GaussianBlur(frame, (9, 9), 0)
 
 
+def check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one() -> None:
+    """The property the occupancy gate rests on, with the shapes built to order.
+
+    Real camera drift is not simulated here and cannot be: a shifted synthetic
+    scene ghosts nothing like a shifted real one, because regular grids and
+    random noise both misbehave, in opposite directions. What is checkable
+    offline is the ranking itself, so the comb below is deliberately larger in
+    area than the patch and deliberately mostly holes. The real drift numbers
+    are in the README, measured against real baselines.
+    """
+    base = textured_frame()
+    reference = mask_overlay(prepare(base))
+
+    comb = base.copy()
+    cv2.line(comb, (400, 300), (800, 300), (20, 20, 20), 7)
+    for x in range(400, 801, 50):
+        cv2.line(comb, (x, 300), (x, 560), (20, 20, 20), 7)
+
+    patch = base.copy()
+    patch[300:450, 500:700] = 20
+
+    sparse = largest_change(mask_overlay(prepare(comb)), reference)
+    filled = largest_change(mask_overlay(prepare(patch)), reference)
+    assert sparse is not None and filled is not None
+
+    assert sparse.area_fraction > filled.area_fraction, (
+        "the sparse shape was meant to be the bigger one",
+        sparse.area_fraction, filled.area_fraction,
+    )
+    assert filled.solidity > 0.9, filled.solidity
+    assert sparse.solidity < 0.5, sparse.solidity
+    assert 0.0 <= sparse.solidity <= 1.0 and 0.0 <= filled.solidity <= 1.0
+
+    print(f"  comb:  area={sparse.area_fraction:.4f} solidity={sparse.solidity:.3f}")
+    print(f"  patch: area={filled.area_fraction:.4f} solidity={filled.solidity:.3f}")
+    print("  area alone ranks the comb first; solidity ranks the patch first")
+
+
 def _sweeper_over(baseline: np.ndarray, min_area_fraction: float = 0.005):
     grays = {p: mask_overlay(prepare(baseline)) for p in ptz.SWEEP_ORDER}
     return OccupancySweeper(
@@ -1110,6 +1148,7 @@ CHECKS = [
     check_dispatch_survives_a_failing_notifier,
     check_ptz_login_then_move,
     check_ptz_rejects_bad_direction_and_failed_login,
+    check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one,
     check_occupancy_tells_a_matching_frame_from_a_changed_one,
     check_occupancy_ignores_the_burnt_in_timestamp,
     check_sweep_result_reports_where_she_was_found,
