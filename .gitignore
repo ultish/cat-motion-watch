@@ -1,9 +1,9 @@
 .env
 snapshots/
-yolov8n.pt
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 env/
 ENV/
+baselines/

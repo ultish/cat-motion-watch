@@ -144,6 +144,13 @@ async def stream_session(
                 result = await sweeper.sweep(lambda: anext(frame_iter))
                 log.info("sweep: %s -> found at %s", result.describe(),
                          result.occupied_positions or "nowhere")
+                if result.all_occupied:
+                    log.warning(
+                        "every position differs from its baseline, which one cat "
+                        "cannot cause: the framing has probably drifted off the "
+                        "baselines. Recapture with `python capture_baselines.py` "
+                        "next time the enclosure is empty"
+                    )
 
                 # The camera has just travelled and come back. The reference the
                 # detector built before the sweep describes a view it is no

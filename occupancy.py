@@ -70,6 +70,19 @@ class SweepResult:
         return tuple(check.position for check in self.checks if check.occupied)
 
     @property
+    def all_occupied(self) -> bool:
+        """Every position differs from its baseline, which one cat cannot cause.
+
+        She can only be in one place. Six hits at once means the frames no longer
+        line up with the baselines at all, and the usual reason is that the head
+        has crept off the framing the baselines were shot at (see README, the
+        camera walks about 35px right per sweep). Left unsaid this fails silently
+        in the worst direction: every sweep reads as 'she is here' and the missing
+        alert never fires again.
+        """
+        return bool(self.checks) and all(check.occupied for check in self.checks)
+
+    @property
     def best_frame(self) -> np.ndarray:
         """The frame that differed most from its baseline.
 
