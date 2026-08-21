@@ -60,9 +60,20 @@ different from how it looks when she is not in it?
 
 A sweep drives the camera through all six calibrated positions, grabs one settled
 frame at each, and compares it against `baselines/<position>.jpg`, a photo of that
-same view with the enclosure empty. If any position differs by more than
-`PRESENCE_OCCUPANCY_AREA_FRACTION`, she has been found. If no sweep finds her
-anywhere for `PRESENCE_ABSENT_TIMEOUT_SECONDS`, you get a "Cat missing" alert.
+same view with the enclosure empty. A position counts as occupied when the changed
+region is both **big enough** and **solid enough**: bigger than
+`PRESENCE_OCCUPANCY_AREA_FRACTION` of the frame, and filling at least
+`PRESENCE_OCCUPANCY_MIN_SOLIDITY` of the convex hull drawn around it. If any
+position is occupied, she has been found. If no sweep finds her anywhere for
+`PRESENCE_ABSENT_TIMEOUT_SECONDS`, you get a "Cat missing" alert.
+
+Both, not either, because area alone cannot survive the camera creep below. A
+frame that has merely shifted differs from its baseline over a far wider area
+than a cat does, so area alone reads every position as occupied and the missing
+alert can never fire. What tells them apart is shape: a cat is one filled blob,
+while misregistration is a sprawl of edge ghosts that fills little of the hull
+around it. See the creep section for the measured numbers and for what this
+still does not fix.
 
 This cannot tell a cat from any other new object, and it does not try to. Nothing
 changing at any of six known-good angles for a quarter of an hour is a good
@@ -147,12 +158,58 @@ never fires.
 positions at once, and `watch.py` logs a warning telling you to recapture. That
 turns a silent failure into a loud one. It does not fix it.
 
+Confirmed on real baselines the same day they were captured. The first live sweep
+after capture read OCCUPIED at all six positions: home 6.15%, up1 11.38%, down1
+4.76%, down2 4.80%, left1 19.87%, right1 12.24%, against a 0.5% threshold.
+
+### The solidity gate, and what it does not do
+
+`PRESENCE_OCCUPANCY_MIN_SOLIDITY` is the answer to that, and it is a partial one.
+It does not align anything and does not reduce the drift by a pixel. It only
+stops most drift being *read* as a cat, by asking a second question about the
+changed region's shape rather than its size.
+
+Measured 2026-08-21 against the real baselines, as contour area over convex hull
+area:
+
+| What | Solidity | Samples |
+|---|---|---|
+| Pure 5 to 35px shift | 0.26 to 0.77 | 30 |
+| Pure 58 to 120px shift | 0.54 to 0.79 | 24 |
+| Three real drifted sweeps, 15:17 to 15:33 | 0.45 to 0.85 | 18 positions |
+| Composited cat-sized object | 0.82 to 0.99 | 18 |
+| Real cat-sized movement, camera held still | 0.70 to 0.98 | 89 frames |
+
+At the shipped 0.85, 17 of those 18 real drifted positions read empty. **The
+eighteenth did not**: a `left1` frame that had drifted so far it differed from its
+baseline over 79% of the frame scored 0.852 and read OCCUPIED. That is the honest
+limit of this approach. Past roughly half the frame, the two views barely overlap,
+whole objects displace rather than ghosting at their edges, and the blob is solid
+again. The gate works in the moderate-drift regime the morning sweep sat in and
+gives up in the gross one.
+
+One occupied position is enough to make `SweepResult.seen` true, so that single
+outlier is enough to suppress a missing alert for that sweep. If you want this
+airtight, the obvious next guard is an **upper** bound on area: nothing covering
+half the frame is a cat, and every real cat-sized blob measured sat under 5%.
+That was left out deliberately rather than forgotten, so that the gate shipped as
+one idea that could be judged on its own numbers.
+
+Note what changed operationally. Drift used to announce itself through
+`all_occupied`, six hits at once. Now drift mostly reads as *nothing* occupied, so
+it announces itself as spurious "Cat missing" alerts instead, whose wording
+("no change from the empty baseline at any position") is misleading: there is
+enormous change, it is just not solid. The sweep log carries both numbers per
+position now, so `sweep: home=64.57%/sol0.72 ...` tells you which case you are in
+at a glance. Six positions all reading tens of percent means recapture, not a
+missing cat.
+
 Aligning each frame to its baseline by template matching before diffing was
 tried: it cuts the error from 0.177 to about 0.055, confidently (match peak 0.90
 to 0.97), but that is still above the cat signal, and this lens has enough barrel
-distortion that a pan is not a pure translation. It was not shipped, because it
-cannot be honestly calibrated until real empty baselines exist. **Whoever picks
-this up next should start here.**
+distortion that a pan is not a pure translation. **Whoever picks this up next
+should still start here.** The solidity gate buys time; it does not remove the
+need for alignment, and it cannot survive the drift growing without bound.
 
 The enclosure camera is `sd24`. Video is the WHEP stream on
 `https://spr.pawshotel.au/sd24/whep`. Pan/tilt is a different host: the WordPress
