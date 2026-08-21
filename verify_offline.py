@@ -406,7 +406,9 @@ def check_presence_alert_carries_the_frame_she_was_most_visible_in() -> None:
 
     assert missing is not None, "a complete empty sweep past the timeout fired nothing"
     assert missing.frame is checks[5].frame, "the alert did not carry the closest-call frame"
-    print(f"  down1 at 0.40% was the closest call of the empty sweep, and is the alert frame")
+    closest = checks[5]
+    print(f"  {closest.position} at {closest.area_fraction:.2%} was the closest call"
+          f" of the empty sweep, and is the frame the alert carries")
 
 
 def synthetic_event() -> MotionEvent:
