@@ -154,6 +154,8 @@ check 'nothing written by the rejected posts' "$BEFORE" "$(bucket_keys | wc -l |
 check 'valid token, body that is not a JPEG' 400 "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/ingest" \
 	-H "Authorization: Bearer $INGEST_TOKEN" -H 'X-Alert-Kind: motion' --data-binary 'not-an-image')"
 check 'valid token, unknown alert kind' 400 "$(ingest "$INGEST_TOKEN" wat "$STAMP" nope)"
+check 'the retired sweep-era kind is no longer accepted' 400 \
+	"$(ingest "$INGEST_TOKEN" cat_missing "$STAMP" nope)"
 check 'valid token, unparseable timestamp' 400 "$(ingest "$INGEST_TOKEN" motion 'yesterday-ish' nope)"
 check 'still nothing written' "$BEFORE" "$(bucket_keys | wc -l | tr -d ' ')"
 
@@ -170,6 +172,23 @@ contains 'newest-page live flag' 'data-live="1"' "$WORK/hist.html"
 contains 'newest fingerprint' 'data-newest="events/' "$WORK/hist.html"
 contains 'stored count fingerprint' 'data-total="1"' "$WORK/hist.html"
 contains 'polls the same page' 'fetch(location.pathname' "$WORK/hist.html"
+
+echo
+echo '=== 4b. the view-watcher alert kinds round-trip ==='
+# Deliberately older than every other fixture, so the retention section below
+# still evicts down to the events it chose rather than to these.
+n=1
+for kind in view_rebaselined view_differs view_matches; do
+	check "$kind accepted" 201 \
+		"$(ingest "$INGEST_TOKEN" "$kind" "2026-08-19T0$n:00:00.000Z" "$kind sample")"
+	n=$((n + 1))
+done
+check 'view page still renders' 200 \
+	"$(curl -s -o "$WORK/views.html" -w '%{http_code}' "$BASE/h/$VIEW_TOKEN")"
+for kind in view_rebaselined view_differs view_matches; do
+	contains "$kind styled in HTML" "kind-$kind" "$WORK/views.html"
+done
+contains 'view reset labelled' 'view reset' "$WORK/views.html"
 
 echo
 echo '=== 5. GET /h/<wrong token> is a plain 404 ==='

@@ -14,7 +14,12 @@ export interface Env {
 	MAX_EVENTS?: string;
 }
 
-const ALERT_KINDS: readonly string[] = ['motion', 'cat_missing', 'cat_returned'];
+const ALERT_KINDS: readonly string[] = [
+	'motion',
+	'view_rebaselined',
+	'view_differs',
+	'view_matches',
+];
 
 /** One alert, as it round-trips through R2. */
 interface AlertEvent {
@@ -257,21 +262,27 @@ function escapeHtml(value: string): string {
 // Short enough to sit beside the timestamp on one line at the card width.
 const KIND_LABELS: Record<string, string> = {
 	motion: 'motion',
-	cat_missing: 'missing',
-	cat_returned: 'returned',
+	view_rebaselined: 'view reset',
+	view_differs: 'differs',
+	view_matches: 'matches',
+	// Kept so the objects already in R2 from the sweep-era build still read as
+	// something. Nothing writes these any more; see the app's README on why the
+	// presence alerts they came from could not be trusted.
+	cat_missing: 'missing (retired)',
+	cat_returned: 'returned (retired)',
 };
 
 const STYLES = `
 :root {
   --bg: #f4f4f1; --card: #ffffff; --fg: #1b1b19; --muted: #6d6d66;
   --line: #e0e0da; --shade: #eeeee9;
-  --motion: #4a6fa5; --missing: #b0602a; --returned: #4c7a4a;
+  --motion: #4a6fa5; --differs: #b0602a; --matches: #4c7a4a; --reset: #6d6d66;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #141413; --card: #1e1e1c; --fg: #e9e9e4; --muted: #9a9a91;
     --line: #2f2f2b; --shade: #262623;
-    --motion: #8fb0dd; --missing: #e0a06a; --returned: #92c48f;
+    --motion: #8fb0dd; --differs: #e0a06a; --matches: #92c48f; --reset: #9a9a91;
   }
 }
 * { box-sizing: border-box; }
@@ -296,8 +307,9 @@ h1 { font-size: 1.1rem; margin: 0; font-weight: 600; letter-spacing: .01em; }
   text-transform: uppercase; color: var(--kind, var(--muted)); border: 1px solid currentColor;
   border-radius: 999px; padding: .05rem .45rem; }
 .kind-motion { --kind: var(--motion); }
-.kind-cat_missing { --kind: var(--missing); }
-.kind-cat_returned { --kind: var(--returned); }
+.kind-view_differs { --kind: var(--differs); }
+.kind-view_matches { --kind: var(--matches); }
+.kind-view_rebaselined { --kind: var(--reset); }
 .msg { color: var(--muted); font-size: .85rem; margin-top: .3rem; overflow-wrap: anywhere; }
 .empty { color: var(--muted); padding: 3rem 0; text-align: center; }
 nav { margin-top: 2rem; display: flex; gap: 1rem; justify-content: center; }
