@@ -18,10 +18,14 @@ from typing import Any
 from unittest import mock
 from urllib.parse import urljoin
 
+import av
 import cv2
 import numpy as np
+from aiortc.codecs.h264 import H264Decoder
+from aiortc.jitterbuffer import JitterFrame
 
 import config
+import hwdecode
 import notify
 import viewmatch
 import watch as watch_module
@@ -87,6 +91,7 @@ def check_config_defaults() -> None:
     assert cfg.ptz_cam_id == "sd24", cfg.ptz_cam_id
     assert cfg.ptz_username is None, cfg.ptz_username
     assert cfg.ptz_password is None, cfg.ptz_password
+    assert cfg.vaapi_device is None, cfg.vaapi_device
     print(f"  defaults: {cfg}")
 
 
@@ -109,6 +114,7 @@ def check_config_parses_strings_to_types() -> None:
         "PTZ_CAM_ID": "sd99",
         "PTZ_USERNAME": "ptz-user",
         "PTZ_PASSWORD": "ptz-pass",
+        "VAAPI_DEVICE": "/dev/dri/renderD128",
     }
     with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
         config, "load_dotenv", lambda *a, **k: None
@@ -142,6 +148,8 @@ def check_config_parses_strings_to_types() -> None:
     assert cfg.ptz_password == "ptz-pass", cfg.ptz_password
     assert "***" in repr(cfg) and "ptz-pass" not in repr(cfg), repr(cfg)
     print(f"  parsed: ptz_origin={cfg.ptz_origin!r} cam={cfg.ptz_cam_id!r} user={cfg.ptz_username!r}")
+    assert cfg.vaapi_device == "/dev/dri/renderD128", cfg.vaapi_device
+    print(f"  parsed: vaapi_device={cfg.vaapi_device!r}, and it is not checked here")
 
 
 def check_config_rejects_half_history() -> None:
@@ -364,6 +372,7 @@ def config_with(
         ptz_cam_id="sd24",
         ptz_username=None,
         ptz_password=None,
+        vaapi_device=None,
     )
 
 
@@ -891,6 +900,101 @@ def check_the_watch_loop_stops_detecting_motion_while_the_camera_is_moving() -> 
     print(f"  dispatched {dispatched}, motion reference reset {resets}x")
 
 
+def h264_bitstream(image: np.ndarray) -> bytes:
+    """`image` as one annex-b h264 keyframe, shaped the way a WHEP frame arrives.
+
+    zerolatency and no B-frames are what make the decoder hand the frame back on
+    the first call instead of holding it for reordering.
+    """
+    encoder = av.CodecContext.create("libx264", "w")
+    encoder.width, encoder.height = image.shape[1], image.shape[0]
+    encoder.pix_fmt = "yuv420p"
+    encoder.options = {"tune": "zerolatency"}
+    encoder.max_b_frames = 0
+    frame = av.VideoFrame.from_ndarray(image, format="bgr24")
+    packets = encoder.encode(frame) + encoder.encode(None)
+    return b"".join(bytes(packet) for packet in packets)
+
+
+def decode_one(decoder: H264Decoder, bitstream: bytes) -> np.ndarray:
+    frames = decoder.decode(JitterFrame(data=bitstream, timestamp=0))
+    assert len(frames) == 1, f"decoded {len(frames)} frames, wanted 1"
+    return frames[0].to_ndarray(format="bgr24")
+
+
+def current_decoder_init() -> Any:
+    """H264Decoder's live __init__, so a test can see hwdecode replace it."""
+    return vars(H264Decoder)["__init__"]
+
+
+def check_hardware_decode_stays_off_unless_a_device_is_named() -> None:
+    """The default path on every box but the one Linux server. It must be inert.
+
+    `enable_vaapi_decode` replaces a class attribute on one of aiortc's decoders
+    for the life of the process, so "off" has to mean genuinely never called,
+    not called and declined.
+    """
+    before = current_decoder_init()
+    calls: list[str] = []
+
+    async def stop_after_one(cfg, detector, view, notifiers) -> None:
+        raise KeyboardInterrupt
+
+    with mock.patch.object(
+        watch_module, "enable_vaapi_decode", lambda d: calls.append(d)
+    ), mock.patch.object(watch_module, "stream_session", stop_after_one):
+        try:
+            asyncio.run(watch_module.watch(config_with(None)))
+        except KeyboardInterrupt:
+            pass
+
+    assert calls == [], f"hardware decode was set up without being asked: {calls}"
+    assert current_decoder_init() is before, "aiortc's decoder was replaced anyway"
+
+    decoder = H264Decoder()
+    assert not decoder.codec.is_hwaccel, "decoder came up on hardware"
+    source = synthetic_frame(RECT)
+    decoded = decode_one(decoder, h264_bitstream(source))
+    assert decoded.shape == source.shape, (decoded.shape, source.shape)
+    print("  VAAPI_DEVICE unset: enable_vaapi_decode never called,")
+    print(f"  aiortc's H264Decoder untouched, software {decoder.codec.name} decoded")
+    print(f"  a {decoded.shape} {decoded.dtype} frame")
+
+
+def check_hardware_decode_falls_back_instead_of_crashing() -> None:
+    """Every way VAAPI can be unavailable, on any box, ends in software decode.
+
+    Which branch a given machine takes depends on how its `av` was built, so
+    this asserts on the outcome and prints the reason rather than pinning the
+    reason. A Mac takes the "built without VAAPI" branch for all three.
+    """
+    before = current_decoder_init()
+    with tempfile.TemporaryDirectory() as tmp:
+        not_a_device = Path(tmp) / "renderD128"
+        not_a_device.write_bytes(b"")
+        cases = {
+            "missing device": "/dev/dri/renderD_nope",
+            "not a render node": str(not_a_device),
+            "a directory": tmp,
+        }
+        for name, device in cases.items():
+            with mock.patch.object(hwdecode.log, "warning") as warned:
+                assert hwdecode.enable_vaapi_decode(device) is False, name
+            assert warned.call_count == 1, f"{name}: {warned.call_count} warnings"
+            message = warned.call_args.args[0] % warned.call_args.args[1:]
+            assert "software decode" in message, message
+            assert device in message, message
+            print(f"  {name}: {message}")
+
+    assert current_decoder_init() is before, "a rejected device replaced the decoder"
+    decoder = H264Decoder()
+    assert not decoder.codec.is_hwaccel, "decoder came up on hardware"
+    source = synthetic_frame(RECT)
+    decoded = decode_one(decoder, h264_bitstream(source))
+    assert decoded.shape == source.shape, (decoded.shape, source.shape)
+    print(f"  after all three, software decode still returns a {decoded.shape} frame")
+
+
 def check_relative_location_resolves() -> None:
     endpoint = "https://spr.pawshotel.au/sd24/whep"
     resolved = urljoin(endpoint, "/sd24/whep/8f3a9c21-d7e6-4b05-9a11-000000000000")
@@ -964,6 +1068,8 @@ CHECKS = [
     check_frames_ends_cleanly_when_the_track_drops,
     check_watch_reconnects_and_keeps_the_same_detectors,
     check_the_watch_loop_stops_detecting_motion_while_the_camera_is_moving,
+    check_hardware_decode_stays_off_unless_a_device_is_named,
+    check_hardware_decode_falls_back_instead_of_crashing,
     check_relative_location_resolves,
     check_close_is_idempotent_and_survives_a_failing_delete,
     check_ctrl_c_deletes_the_session,

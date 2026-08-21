@@ -6,6 +6,7 @@ import logging
 import time
 
 from config import Config
+from hwdecode import enable_vaapi_decode
 from motion import MotionDetector
 from notify import (
     Alert,
@@ -66,6 +67,11 @@ async def dispatch(notifiers: list[Notifier], alert: Alert) -> None:
 
 
 async def watch(config: Config) -> None:
+    # This replaces aiortc's decoder class, so it has to happen before any WHEP
+    # session builds one, and it only ever has to happen once.
+    if config.vaapi_device:
+        enable_vaapi_decode(config.vaapi_device)
+
     detector = MotionDetector(
         min_area_fraction=config.motion_area_fraction,
         cooldown_seconds=config.motion_cooldown_seconds,

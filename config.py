@@ -26,6 +26,7 @@ class Config:
     ptz_cam_id: str
     ptz_username: str | None
     ptz_password: str | None
+    vaapi_device: str | None
 
     def __repr__(self) -> str:
         fields = []
@@ -97,4 +98,8 @@ class Config:
             ptz_cam_id=os.getenv("PTZ_CAM_ID", "sd24").strip() or "sd24",
             ptz_username=ptz_username,
             ptz_password=ptz_password,
+            # Deliberately not checked here. A device that has gone missing must
+            # not stop the watcher from starting; hwdecode.py reports it and
+            # falls back to software decode instead.
+            vaapi_device=os.getenv("VAAPI_DEVICE", "").strip() or None,
         )
