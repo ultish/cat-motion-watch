@@ -193,10 +193,10 @@ class OccupancySweeper:
             # Both, because area alone cannot survive this camera's creep. The
             # head does not come back to the same framing even when a sweep's
             # taps net to zero, and a shifted frame differs from its baseline
-            # over a far wider area than a cat does: measured on the real
-            # baselines, 2 to 47% against her 0.5 to 4%. What separates them is
-            # shape. She is one filled blob; misregistration is a sprawl of edge
-            # ghosts that fills little of the hull around it.
+            # over a far wider area than a cat does: 2 to 80% measured across
+            # real sweeps, against her 0.5 to 5%. What separates them is shape.
+            # She is one filled blob; misregistration is a sprawl of edge ghosts
+            # that fills little of the hull around it.
             occupied=(
                 area_fraction >= self._min_area_fraction
                 and solidity >= self._min_solidity

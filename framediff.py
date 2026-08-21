@@ -34,14 +34,17 @@ class Change:
     frame that is merely misregistered against its reference, which is what the
     camera creep in the README produces, lights up every edge in the scene at
     once; dilation then merges those ghost lines into one contour that can be
-    larger in area than a cat but is mostly holes. Measured on today's real
-    baselines, a pure 5 to 120px shift scores 0.26 to 0.79, while real objects
-    added to an otherwise identical scene score 0.82 to 0.99.
+    larger in area than a cat but is mostly holes. Measured 2026-08-21 on the
+    real baselines, a pure 5 to 120px shift scores 0.26 to 0.79, while real
+    objects added to an otherwise identical scene score 0.82 to 0.99.
 
     Hull, not bounding box. Bounding-box fill was measured on the same frames
-    and does not separate the two cases at all: misregistration scored 0.11 to
-    0.77 there against 0.45 to 0.98 for real objects, because that ratio also
-    punishes any elongated shape, and a cat with her tail out is elongated.
+    and does not separate the two cases: misregistration scored 0.11 to 0.77
+    there, and while a compact added object scored 0.79 to 0.98, a non-convex
+    one dropped to 0.46, straight into the middle of the drift range. That
+    ratio punishes any elongated shape, and a cat with her tail out is
+    elongated. A hull is not fooled by elongation, only by raggedness, which is
+    the thing actually being asked about.
     """
 
     area_fraction: float
