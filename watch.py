@@ -73,6 +73,7 @@ def build_sweeper(config: Config) -> OccupancySweeper | None:
         ptz=PtzClient.from_config(config),
         baselines=baselines,
         min_area_fraction=config.presence_occupancy_area_fraction,
+        min_solidity=config.presence_occupancy_min_solidity,
     )
 
 

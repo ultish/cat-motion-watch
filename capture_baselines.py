@@ -46,6 +46,7 @@ async def run(config: Config, output_dir: Path, check_only: bool) -> int:
             ptz=ptz,
             baselines=baselines,
             min_area_fraction=config.presence_occupancy_area_fraction,
+            min_solidity=config.presence_occupancy_min_solidity,
         )
 
     async with WhepStream(config.whep_url) as stream:
@@ -61,8 +62,8 @@ async def run(config: Config, output_dir: Path, check_only: bool) -> int:
         assert sweeper is not None
         for position, frame in captured:
             check = sweeper.check_frame(position, frame)
-            log.info("%-7s differs from baseline by %.4f -> %s", position,
-                     check.area_fraction,
+            log.info("%-7s differs from baseline by %.4f at solidity %.3f -> %s",
+                     position, check.area_fraction, check.solidity,
                      "OCCUPIED" if check.occupied else "empty")
         return 0
 

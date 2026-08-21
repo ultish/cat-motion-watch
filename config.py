@@ -17,6 +17,7 @@ class Config:
     presence_absent_timeout_seconds: float
     presence_sweep_interval_seconds: float
     presence_occupancy_area_fraction: float
+    presence_occupancy_min_solidity: float
     baseline_dir: Path
     history_url: str | None
     history_ingest_token: str | None
@@ -78,6 +79,9 @@ class Config:
             presence_sweep_interval_seconds=sweep_interval,
             presence_occupancy_area_fraction=float(
                 os.getenv("PRESENCE_OCCUPANCY_AREA_FRACTION", "0.005")
+            ),
+            presence_occupancy_min_solidity=float(
+                os.getenv("PRESENCE_OCCUPANCY_MIN_SOLIDITY", "0.85")
             ),
             baseline_dir=Path(os.getenv("BASELINE_DIR", "./baselines")),
             history_url=history_url,

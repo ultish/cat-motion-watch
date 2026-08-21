@@ -53,6 +53,7 @@ class PositionCheck:
     position: str
     frame: np.ndarray
     area_fraction: float
+    solidity: float
     occupied: bool
 
 
@@ -93,8 +94,16 @@ class SweepResult:
         return max(self.checks, key=lambda check: check.area_fraction).frame
 
     def describe(self) -> str:
+        """Both numbers per position, because both decide the verdict.
+
+        Area alone was ambiguous in the logs the moment the camera started
+        creeping: six positions all reading a few percent looked identical to
+        six positions all holding a cat. The solidity beside it is what says
+        which, and it is also the number to recalibrate against.
+        """
         return " ".join(
-            f"{check.position}={check.area_fraction:.2%}" for check in self.checks
+            f"{check.position}={check.area_fraction:.2%}/sol{check.solidity:.2f}"
+            for check in self.checks
         )
 
 
@@ -154,6 +163,7 @@ class OccupancySweeper:
         ptz: PtzClient,
         baselines: BaselineSet,
         min_area_fraction: float,
+        min_solidity: float,
         settle_seconds: float = SETTLE_SECONDS,
     ) -> None:
         if not baselines.complete:
@@ -161,6 +171,7 @@ class OccupancySweeper:
         self._ptz = ptz
         self._baselines = baselines
         self._min_area_fraction = min_area_fraction
+        self._min_solidity = min_solidity
         self._settle_seconds = settle_seconds
 
     def check_frame(self, position: str, frame: np.ndarray) -> PositionCheck:
@@ -173,11 +184,23 @@ class OccupancySweeper:
             )
         change = largest_change(gray, baseline)
         area_fraction = 0.0 if change is None else change.area_fraction
+        solidity = 0.0 if change is None else change.solidity
         return PositionCheck(
             position=position,
             frame=frame,
             area_fraction=area_fraction,
-            occupied=area_fraction >= self._min_area_fraction,
+            solidity=solidity,
+            # Both, because area alone cannot survive this camera's creep. The
+            # head does not come back to the same framing even when a sweep's
+            # taps net to zero, and a shifted frame differs from its baseline
+            # over a far wider area than a cat does: measured on the real
+            # baselines, 2 to 47% against her 0.5 to 4%. What separates them is
+            # shape. She is one filled blob; misregistration is a sprawl of edge
+            # ghosts that fills little of the hull around it.
+            occupied=(
+                area_fraction >= self._min_area_fraction
+                and solidity >= self._min_solidity
+            ),
         )
 
     async def sweep(self, next_frame: NextFrame) -> SweepResult:

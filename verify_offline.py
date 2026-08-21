@@ -90,6 +90,7 @@ def check_config_defaults() -> None:
     assert cfg.presence_absent_timeout_seconds == 900.0, cfg.presence_absent_timeout_seconds
     assert cfg.presence_sweep_interval_seconds == 300.0, cfg.presence_sweep_interval_seconds
     assert cfg.presence_occupancy_area_fraction == 0.005, cfg.presence_occupancy_area_fraction
+    assert cfg.presence_occupancy_min_solidity == 0.85, cfg.presence_occupancy_min_solidity
     assert cfg.baseline_dir == Path("./baselines"), cfg.baseline_dir
     assert cfg.history_url is None, cfg.history_url
     assert cfg.history_ingest_token is None, cfg.history_ingest_token
@@ -110,6 +111,7 @@ def check_config_parses_strings_to_types() -> None:
         "PRESENCE_ABSENT_TIMEOUT_SECONDS": "90",
         "PRESENCE_SWEEP_INTERVAL_SECONDS": "120",
         "PRESENCE_OCCUPANCY_AREA_FRACTION": "0.02",
+        "PRESENCE_OCCUPANCY_MIN_SOLIDITY": "0.7",
         "BASELINE_DIR": "/tmp/baselines",
         "HISTORY_URL": "https://cat-cam-history.example.workers.dev/",
         "HISTORY_INGEST_TOKEN": "test-ingest-token",
@@ -134,6 +136,7 @@ def check_config_parses_strings_to_types() -> None:
     assert cfg.presence_absent_timeout_seconds == 90.0, cfg.presence_absent_timeout_seconds
     assert cfg.presence_sweep_interval_seconds == 120.0, cfg.presence_sweep_interval_seconds
     assert cfg.presence_occupancy_area_fraction == 0.02, cfg.presence_occupancy_area_fraction
+    assert cfg.presence_occupancy_min_solidity == 0.7, cfg.presence_occupancy_min_solidity
     assert cfg.baseline_dir == Path("/tmp/baselines"), cfg.baseline_dir
     assert cfg.history_url == "https://cat-cam-history.example.workers.dev", cfg.history_url
     assert cfg.history_ingest_token == "test-ingest-token", cfg.history_ingest_token
@@ -288,6 +291,7 @@ def sweep_of(seen: bool, complete: bool = True, positions: int = 6) -> SweepResu
             position=position,
             frame=synthetic_frame(RECT if seen else None),
             area_fraction=0.02 if seen else 0.0001,
+            solidity=0.95 if seen else 0.4,
             occupied=seen,
         )
         for position in ptz.SWEEP_ORDER[:positions]
@@ -389,7 +393,13 @@ def check_a_sweep_cut_short_is_not_evidence_of_an_empty_enclosure() -> None:
 def check_presence_alert_carries_the_frame_she_was_most_visible_in() -> None:
     clock = FakeClock()
     checks = tuple(
-        PositionCheck(position, synthetic_frame(), fraction, fraction >= 0.005)
+        PositionCheck(
+            position=position,
+            frame=synthetic_frame(),
+            area_fraction=fraction,
+            solidity=0.95,
+            occupied=fraction >= 0.005,
+        )
         for position, fraction in zip(ptz.SWEEP_ORDER, [0.0, 0.001, 0.03, 0.002, 0.0, 0.004])
     )
     with fake_presence(clock) as detector:
@@ -558,6 +568,7 @@ def config_with(
         presence_absent_timeout_seconds=900.0,
         presence_sweep_interval_seconds=300.0,
         presence_occupancy_area_fraction=0.005,
+        presence_occupancy_min_solidity=0.85,
         baseline_dir=Path("/tmp/baselines-does-not-exist"),
         history_url=history_url,
         history_ingest_token=history_ingest_token,
@@ -772,11 +783,16 @@ def check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one() -> None:
     print("  area alone ranks the comb first; solidity ranks the patch first")
 
 
-def _sweeper_over(baseline: np.ndarray, min_area_fraction: float = 0.005):
+def _sweeper_over(
+    baseline: np.ndarray,
+    min_area_fraction: float = 0.005,
+    min_solidity: float = 0.85,
+):
     grays = {p: mask_overlay(prepare(baseline)) for p in ptz.SWEEP_ORDER}
     return OccupancySweeper(
         ptz=mock.Mock(), baselines=BaselineSet(grays=grays),
         min_area_fraction=min_area_fraction,
+        min_solidity=min_solidity,
     )
 
 
@@ -805,6 +821,42 @@ def check_occupancy_tells_a_matching_frame_from_a_changed_one() -> None:
     )
     print(f"  baseline through JPEG: {unchanged.area_fraction:.5f} -> occupied={unchanged.occupied}")
     print(f"  200x150 patch added:   {changed.area_fraction:.5f} -> occupied={changed.occupied}")
+
+
+def check_occupancy_needs_area_and_solidity_together() -> None:
+    """A big sparse change is not a cat, however much of the frame it covers."""
+    baseline = textured_frame()
+    sweeper = _sweeper_over(baseline)
+
+    sparse = baseline.copy()
+    cv2.line(sparse, (400, 300), (800, 300), (20, 20, 20), 7)
+    for x in range(400, 801, 50):
+        cv2.line(sparse, (x, 300), (x, 560), (20, 20, 20), 7)
+
+    solid = baseline.copy()
+    solid[300:450, 500:700] = 20
+
+    scattered = sweeper.check_frame("home", sparse)
+    blob = sweeper.check_frame("home", solid)
+
+    assert scattered.area_fraction > blob.area_fraction, (
+        "the sparse frame was meant to change more of the frame",
+        scattered.area_fraction, blob.area_fraction,
+    )
+    assert scattered.area_fraction >= 0.005, scattered.area_fraction
+    assert not scattered.occupied, f"a sparse change read as a cat: {scattered}"
+    assert blob.occupied, f"a solid cat-sized blob read as empty: {blob}"
+
+    # Same frame, solidity gate opened up: it is the gate doing the work above,
+    # not the area threshold quietly rejecting it for some other reason.
+    permissive = _sweeper_over(baseline, min_solidity=0.0).check_frame("home", sparse)
+    assert permissive.occupied, permissive
+
+    print(f"  sparse: area={scattered.area_fraction:.4f} solidity={scattered.solidity:.3f}"
+          f" -> occupied={scattered.occupied}")
+    print(f"  solid:  area={blob.area_fraction:.4f} solidity={blob.solidity:.3f}"
+          f" -> occupied={blob.occupied}")
+    print("  the same sparse frame at min_solidity=0.0 reads occupied, so the gate is the cause")
 
 
 def check_occupancy_ignores_the_burnt_in_timestamp() -> None:
@@ -860,7 +912,9 @@ def check_baselines_load_and_report_what_is_missing() -> None:
         assert not partial.complete, partial.missing
         assert partial.missing == ("down2", "left1", "right1"), partial.missing
         try:
-            OccupancySweeper(mock.Mock(), partial, min_area_fraction=0.005)
+            OccupancySweeper(
+                mock.Mock(), partial, min_area_fraction=0.005, min_solidity=0.85
+            )
         except OccupancyError as error:
             assert "down2" in str(error), error
         else:
@@ -1038,10 +1092,11 @@ def check_a_sweep_pulls_from_the_one_live_stream_and_motion_skips_those_frames()
             ptz=RecordingPtz(),
             baselines=BaselineSet(grays={p: None for p in ptz.SWEEP_ORDER}),
             min_area_fraction=0.005,
+            min_solidity=0.85,
             settle_seconds=0.0,
         )
         sweeper.check_frame = lambda position, frame: PositionCheck(
-            position, frame, 0.0, False
+            position, frame, 0.0, 0.0, False
         )
         detector = RecordingDetector()
         cfg = config_with(None)
@@ -1150,6 +1205,7 @@ CHECKS = [
     check_ptz_rejects_bad_direction_and_failed_login,
     check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one,
     check_occupancy_tells_a_matching_frame_from_a_changed_one,
+    check_occupancy_needs_area_and_solidity_together,
     check_occupancy_ignores_the_burnt_in_timestamp,
     check_sweep_result_reports_where_she_was_found,
     check_baselines_load_and_report_what_is_missing,
