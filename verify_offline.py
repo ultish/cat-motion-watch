@@ -253,6 +253,34 @@ class FakeClock:
         self.now += seconds
 
 
+def check_motion_reference_reset_stops_a_post_sweep_false_alarm() -> None:
+    # The camera does not come back from a sweep pointing exactly where it left.
+    # Measured on the real camera: about 35px of pan per sweep, which against the
+    # pre-sweep reference reads as 17% of the frame moving. Modelled here by
+    # shifting the scene, since the offline checks carry no captured frames.
+    scene = textured_frame()
+    drifted = np.roll(scene, 35, axis=1)
+
+    stale = seeded_detector(cooldown_seconds=0.0)
+    for _ in range(10):
+        stale.process(scene)
+    without_reset = stale.process(drifted)
+
+    fresh = seeded_detector(cooldown_seconds=0.0)
+    for _ in range(10):
+        fresh.process(scene)
+    # What watch.py does the moment a sweep returns home.
+    fresh.reset()
+    first_back = fresh.process(drifted)
+    second_back = fresh.process(drifted)
+
+    assert without_reset is not None, "the drift model is too weak to fire at all"
+    assert first_back is None, f"reset() did not suppress the false alarm: {first_back}"
+    assert second_back is None, f"the reseeded reference still fired: {second_back}"
+    print(f"  35px of return drift, stale reference: fires at {without_reset.area_fraction:.1%}")
+    print(f"  same frames after reset():             {first_back} then {second_back}")
+
+
 def sweep_of(seen: bool, complete: bool = True, positions: int = 6) -> SweepResult:
     """A sweep result with no camera and no image work behind it."""
     checks = tuple(
@@ -986,6 +1014,7 @@ CHECKS = [
     check_detector_fires_on_moving_rectangle,
     check_event_frame_is_annotated_without_touching_the_source,
     check_cooldown_suppresses_second_event,
+    check_motion_reference_reset_stops_a_post_sweep_false_alarm,
     check_one_empty_sweep_does_not_fire_an_alert,
     check_presence_fires_once_on_going_absent,
     check_presence_returns_promptly,
