@@ -15,8 +15,9 @@ class Config:
     motion_cooldown_seconds: float
     motion_area_fraction: float
     presence_absent_timeout_seconds: float
-    presence_check_interval_seconds: float
-    presence_confidence_threshold: float
+    presence_sweep_interval_seconds: float
+    presence_occupancy_area_fraction: float
+    baseline_dir: Path
     history_url: str | None
     history_ingest_token: str | None
     ptz_origin: str
@@ -51,6 +52,16 @@ class Config:
         )
         if not ptz_origin.startswith(("https://", "http://")):
             raise ValueError("PTZ_ORIGIN must be an http(s) origin")
+        # One sweep moves the head ten times and takes about 25 seconds of real
+        # time. An interval near that would leave the camera slewing more or less
+        # constantly, which is both hard on the mechanism and useless: motion
+        # detection is skipped for every frame a sweep consumes.
+        sweep_interval = float(os.getenv("PRESENCE_SWEEP_INTERVAL_SECONDS", "300"))
+        if sweep_interval < 60:
+            raise ValueError(
+                "PRESENCE_SWEEP_INTERVAL_SECONDS must be at least 60; one sweep "
+                f"alone takes about 25s of camera movement (got {sweep_interval})"
+            )
         ptz_username = os.getenv("PTZ_USERNAME", "").strip() or None
         ptz_password = os.getenv("PTZ_PASSWORD", "").strip() or None
         if (ptz_username is None) != (ptz_password is None):
@@ -62,14 +73,13 @@ class Config:
             motion_cooldown_seconds=float(os.getenv("MOTION_COOLDOWN_SECONDS", "20")),
             motion_area_fraction=float(os.getenv("MOTION_AREA_FRACTION", "0.005")),
             presence_absent_timeout_seconds=float(
-                os.getenv("PRESENCE_ABSENT_TIMEOUT_SECONDS", "300")
+                os.getenv("PRESENCE_ABSENT_TIMEOUT_SECONDS", "900")
             ),
-            presence_check_interval_seconds=float(
-                os.getenv("PRESENCE_CHECK_INTERVAL_SECONDS", "3")
+            presence_sweep_interval_seconds=sweep_interval,
+            presence_occupancy_area_fraction=float(
+                os.getenv("PRESENCE_OCCUPANCY_AREA_FRACTION", "0.005")
             ),
-            presence_confidence_threshold=float(
-                os.getenv("PRESENCE_CONFIDENCE_THRESHOLD", "0.25")
-            ),
+            baseline_dir=Path(os.getenv("BASELINE_DIR", "./baselines")),
             history_url=history_url,
             history_ingest_token=history_ingest_token,
             ptz_origin=ptz_origin,

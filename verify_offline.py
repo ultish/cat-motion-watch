@@ -34,6 +34,7 @@ from framediff import largest_change, mask_overlay, prepare
 from motion import MotionDetector, MotionEvent
 from occupancy import (
     BaselineSet,
+    PositionCheck,
     OccupancyError,
     OccupancySweeper,
     SweepResult,
@@ -86,9 +87,10 @@ def check_config_defaults() -> None:
     assert cfg.snapshot_dir == Path("./snapshots"), cfg.snapshot_dir
     assert cfg.motion_cooldown_seconds == 20.0, cfg.motion_cooldown_seconds
     assert cfg.motion_area_fraction == 0.005, cfg.motion_area_fraction
-    assert cfg.presence_absent_timeout_seconds == 300.0, cfg.presence_absent_timeout_seconds
-    assert cfg.presence_check_interval_seconds == 3.0, cfg.presence_check_interval_seconds
-    assert cfg.presence_confidence_threshold == 0.25, cfg.presence_confidence_threshold
+    assert cfg.presence_absent_timeout_seconds == 900.0, cfg.presence_absent_timeout_seconds
+    assert cfg.presence_sweep_interval_seconds == 300.0, cfg.presence_sweep_interval_seconds
+    assert cfg.presence_occupancy_area_fraction == 0.005, cfg.presence_occupancy_area_fraction
+    assert cfg.baseline_dir == Path("./baselines"), cfg.baseline_dir
     assert cfg.history_url is None, cfg.history_url
     assert cfg.history_ingest_token is None, cfg.history_ingest_token
     assert cfg.ptz_origin == "https://sprlive.pawshotel.au", cfg.ptz_origin
@@ -106,8 +108,9 @@ def check_config_parses_strings_to_types() -> None:
         "MOTION_COOLDOWN_SECONDS": "2.5",
         "MOTION_AREA_FRACTION": "0.01",
         "PRESENCE_ABSENT_TIMEOUT_SECONDS": "90",
-        "PRESENCE_CHECK_INTERVAL_SECONDS": "1.5",
-        "PRESENCE_CONFIDENCE_THRESHOLD": "0.4",
+        "PRESENCE_SWEEP_INTERVAL_SECONDS": "120",
+        "PRESENCE_OCCUPANCY_AREA_FRACTION": "0.02",
+        "BASELINE_DIR": "/tmp/baselines",
         "HISTORY_URL": "https://cat-cam-history.example.workers.dev/",
         "HISTORY_INGEST_TOKEN": "test-ingest-token",
         "PTZ_ORIGIN": "https://sprlive.example.invalid/",
@@ -129,15 +132,16 @@ def check_config_parses_strings_to_types() -> None:
         cfg.presence_absent_timeout_seconds
     )
     assert cfg.presence_absent_timeout_seconds == 90.0, cfg.presence_absent_timeout_seconds
-    assert cfg.presence_check_interval_seconds == 1.5, cfg.presence_check_interval_seconds
-    assert cfg.presence_confidence_threshold == 0.4, cfg.presence_confidence_threshold
+    assert cfg.presence_sweep_interval_seconds == 120.0, cfg.presence_sweep_interval_seconds
+    assert cfg.presence_occupancy_area_fraction == 0.02, cfg.presence_occupancy_area_fraction
+    assert cfg.baseline_dir == Path("/tmp/baselines"), cfg.baseline_dir
     assert cfg.history_url == "https://cat-cam-history.example.workers.dev", cfg.history_url
     assert cfg.history_ingest_token == "test-ingest-token", cfg.history_ingest_token
     print(f"  parsed: cooldown={cfg.motion_cooldown_seconds!r} area={cfg.motion_area_fraction!r}")
     print(
         f"  parsed: absent_timeout={cfg.presence_absent_timeout_seconds!r}"
-        f" interval={cfg.presence_check_interval_seconds!r}"
-        f" confidence={cfg.presence_confidence_threshold!r}"
+        f" sweep_interval={cfg.presence_sweep_interval_seconds!r}"
+        f" occupancy_area={cfg.presence_occupancy_area_fraction!r}"
     )
     print(f"  parsed: history_url={cfg.history_url!r}")
     assert cfg.ptz_origin == "https://sprlive.example.invalid", cfg.ptz_origin
@@ -249,97 +253,132 @@ class FakeClock:
         self.now += seconds
 
 
-class FakeModel:
-    def __init__(self, seen: bool) -> None:
-        self.seen = seen
-        self.calls = 0
+def sweep_of(seen: bool, complete: bool = True, positions: int = 6) -> SweepResult:
+    """A sweep result with no camera and no image work behind it."""
+    checks = tuple(
+        PositionCheck(
+            position=position,
+            frame=synthetic_frame(RECT if seen else None),
+            area_fraction=0.02 if seen else 0.0001,
+            occupied=seen,
+        )
+        for position in ptz.SWEEP_ORDER[:positions]
+    )
+    return SweepResult(checks=checks, complete=complete)
 
-    def predict(self, frame: np.ndarray, **kwargs: Any) -> list[SimpleNamespace]:
-        self.calls += 1
-        return [SimpleNamespace(boxes=[object()] if self.seen else [])]
 
-
-# Patching the clock and the model from out here keeps the test seam out of
-# PresenceDetector, which takes no injectable clock and loads real weights.
 @contextmanager
 def fake_presence(
-    model: FakeModel,
-    clock: FakeClock,
-    absent_timeout_seconds: float = 300.0,
-    check_interval_seconds: float = 3.0,
+    clock: FakeClock, absent_timeout_seconds: float = 900.0
 ) -> Iterator[PresenceDetector]:
-    with mock.patch.object(presence.time, "monotonic", clock), mock.patch.object(
-        presence, "YOLO", lambda _path: model
-    ):
-        yield PresenceDetector(
-            absent_timeout_seconds=absent_timeout_seconds,
-            check_interval_seconds=check_interval_seconds,
-            confidence_threshold=0.25,
-        )
+    with mock.patch.object(presence.time, "monotonic", clock):
+        yield PresenceDetector(absent_timeout_seconds=absent_timeout_seconds)
 
 
-def check_presence_does_not_fire_before_timeout() -> None:
-    clock, model = FakeClock(), FakeModel(seen=False)
-    with fake_presence(model, clock, absent_timeout_seconds=300.0) as detector:
-        clock.advance(299.0)
-        event = detector.process(synthetic_frame())
+def check_one_empty_sweep_does_not_fire_an_alert() -> None:
+    clock = FakeClock()
+    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
+        # Sweeps are 300s apart, so the first two empty ones fall short of the
+        # 900s timeout. Firing on a single empty sweep is the exact failure this
+        # guards: she is often just out of shot of all six angles for a while.
+        events = []
+        for _ in range(3):
+            clock.advance(300.0)
+            events.append(detector.record_sweep(sweep_of(seen=False)))
 
-    assert event is None, f"fired {event} at 299s against a 300s timeout"
-    assert model.calls == 1, model.calls
-    print(f"  299s absent, 300s timeout: returned {event} after {model.calls} inference")
+    assert events[:2] == [None, None], events[:2]
+    assert events[2] is not None and events[2].kind == "cat_missing", events[2]
+    assert events[2].absent_seconds == 900.0, events[2].absent_seconds
+    print(f"  empty sweeps at 300s and 600s: {events[:2]}")
+    print(f"  third at 900s: {events[2].title}: {events[2].describe()}")
 
 
 def check_presence_fires_once_on_going_absent() -> None:
-    clock, model = FakeClock(), FakeModel(seen=False)
-    with fake_presence(model, clock, absent_timeout_seconds=300.0) as detector:
-        clock.advance(301.0)
-        events = [detector.process(synthetic_frame())]
+    clock = FakeClock()
+    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
+        clock.advance(901.0)
+        events = [detector.record_sweep(sweep_of(seen=False))]
         for _ in range(50):
-            clock.advance(10.0)
-            events.append(detector.process(synthetic_frame()))
+            clock.advance(300.0)
+            events.append(detector.record_sweep(sweep_of(seen=False)))
 
     fired = [event for event in events if event is not None]
     assert len(fired) == 1, [event.kind for event in fired]
-    assert events[0] is fired[0], "the event did not come from the timeout-crossing check"
+    assert events[0] is fired[0], "the event did not come from the timeout-crossing sweep"
     assert fired[0].kind == "cat_missing", fired[0].kind
-    assert fired[0].absent_seconds == 301.0, fired[0].absent_seconds
-    assert model.calls == 51, model.calls
+    assert fired[0].absent_seconds == 901.0, fired[0].absent_seconds
 
-    print(f"  {model.calls} absent checks over 801s -> exactly {len(fired)} event")
+    print(f"  51 empty sweeps over {901 + 50 * 300}s -> exactly {len(fired)} event")
     print(f"  {fired[0].title}: {fired[0].describe()}")
 
 
 def check_presence_returns_promptly() -> None:
-    clock, model = FakeClock(), FakeModel(seen=False)
-    with fake_presence(model, clock, absent_timeout_seconds=300.0) as detector:
-        clock.advance(301.0)
-        missing = detector.process(synthetic_frame())
+    clock = FakeClock()
+    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
+        clock.advance(901.0)
+        missing = detector.record_sweep(sweep_of(seen=False))
         assert missing is not None and missing.kind == "cat_missing", missing
 
         clock.advance(4.0)
-        model.seen = True
-        returned = detector.process(synthetic_frame())
+        returned = detector.record_sweep(sweep_of(seen=True))
 
-    assert returned is not None, "re-detection did not fire, it waited for another timeout"
+    assert returned is not None, "the return did not fire, it waited for another timeout"
     assert returned.kind == "cat_returned", returned.kind
-    assert returned.absent_seconds == 305.0, returned.absent_seconds
-    assert "5m 05s" in returned.describe(), returned.describe()
+    assert returned.absent_seconds == 905.0, returned.absent_seconds
+    assert "15m 05s" in returned.describe(), returned.describe()
 
     print(f"  {missing.title}: {missing.describe()}")
-    print(f"  4s later, cat seen -> {returned.title}: {returned.describe()}")
+    print(f"  next sweep finds her -> {returned.title}: {returned.describe()}")
 
 
-def check_presence_throttles_inference() -> None:
-    clock, model = FakeClock(), FakeModel(seen=True)
-    start = clock.now
-    with fake_presence(model, clock, check_interval_seconds=3.0) as detector:
-        for tick in range(150):
-            clock.now = start + tick * 0.06
-            detector.process(synthetic_frame())
+def check_a_sweep_cut_short_is_not_evidence_of_an_empty_enclosure() -> None:
+    clock = FakeClock()
+    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
+        # A dropped stream aborts sweeps for an hour. None of them found her,
+        # but none of them finished looking either, so none may fire an alert.
+        aborted = []
+        for _ in range(12):
+            clock.advance(300.0)
+            aborted.append(detector.record_sweep(sweep_of(seen=False, complete=False, positions=2)))
+        assert detector.state is presence.PresenceState.PRESENT, detector.state
 
-    elapsed = clock.now - start
-    assert model.calls == 3, model.calls
-    print(f"  150 frames over {elapsed:.2f}s at a 3s interval -> {model.calls} inferences")
+        # An aborted sweep that did find her is still good news and still counts.
+        found = detector.record_sweep(sweep_of(seen=True, complete=False, positions=1))
+        # Nothing at all captured is not a data point either way.
+        nothing = detector.record_sweep(sweep_of(seen=False, complete=False, positions=0))
+
+        clock.advance(901.0)
+        finally_fired = detector.record_sweep(sweep_of(seen=False, complete=True))
+
+    assert aborted == [None] * 12, aborted
+    assert found is None and nothing is None, (found, nothing)
+    assert finally_fired is not None and finally_fired.kind == "cat_missing", finally_fired
+    assert finally_fired.absent_seconds == 901.0, finally_fired.absent_seconds
+    print("  12 aborted empty sweeps over 3600s fired nothing, state stayed PRESENT")
+    print(f"  one complete empty sweep 901s later -> {finally_fired.title}")
+
+
+def check_presence_alert_carries_the_frame_she_was_most_visible_in() -> None:
+    clock = FakeClock()
+    checks = tuple(
+        PositionCheck(position, synthetic_frame(), fraction, fraction >= 0.005)
+        for position, fraction in zip(ptz.SWEEP_ORDER, [0.0, 0.001, 0.03, 0.002, 0.0, 0.004])
+    )
+    with fake_presence(clock) as detector:
+        event = detector.record_sweep(SweepResult(checks=checks, complete=True))
+    assert event is None, event
+
+    with fake_presence(clock, absent_timeout_seconds=1.0) as detector:
+        clock.advance(2.0)
+        missing = detector.record_sweep(
+            SweepResult(
+                checks=tuple(c for c in checks if not c.occupied), complete=True
+            )
+        )
+
+    assert missing is not None, "a complete empty sweep past the timeout fired nothing"
+    assert missing.frame is checks[5].frame, "the alert did not carry the closest-call frame"
+    print(f"  down1 at 0.40% was the closest call of the empty sweep, and is the alert frame")
 
 
 def synthetic_event() -> MotionEvent:
@@ -466,7 +505,9 @@ def check_presence_event_satisfies_the_alert_protocol() -> None:
     headers = [call.kwargs["headers"] for call in put.call_args_list]
     assert [header["Title"] for header in headers] == ["Cat motion", "Cat missing"], headers
     assert [header["Message"] for header in headers] == [a.describe() for a in alerts], headers
-    assert headers[1]["Message"] == "no cat detected for 5m 03s", headers[1]
+    assert headers[1]["Message"] == (
+        "no change from the empty baseline at any position for 5m 03s"
+    ), headers[1]
     assert written == ["20260820-143005-000000.jpg", "20260820-143507-000000.jpg"], written
 
     print(f"  one notifier stack, no branching, drove {[type(a).__name__ for a in alerts]}")
@@ -484,9 +525,10 @@ def config_with(
         snapshot_dir=Path("/tmp/shots"),
         motion_cooldown_seconds=20.0,
         motion_area_fraction=0.005,
-        presence_absent_timeout_seconds=300.0,
-        presence_check_interval_seconds=3.0,
-        presence_confidence_threshold=0.25,
+        presence_absent_timeout_seconds=900.0,
+        presence_sweep_interval_seconds=300.0,
+        presence_occupancy_area_fraction=0.005,
+        baseline_dir=Path("/tmp/baselines-does-not-exist"),
         history_url=history_url,
         history_ingest_token=history_ingest_token,
         ptz_origin="https://sprlive.pawshotel.au",
@@ -861,7 +903,7 @@ def check_watch_reconnects_and_keeps_the_same_detectors() -> None:
     sessions: list[tuple[int, int]] = []
     slept: list[float] = []
 
-    async def fake_session(cfg, detector, presence_detector, notifiers) -> None:
+    async def fake_session(cfg, detector, presence_detector, sweeper, notifiers) -> None:
         sessions.append((id(detector), id(presence_detector)))
         if len(sessions) == 3:
             raise KeyboardInterrupt
@@ -872,7 +914,7 @@ def check_watch_reconnects_and_keeps_the_same_detectors() -> None:
 
     with mock.patch.object(watch_module, "stream_session", fake_session), mock.patch.object(
         watch_module.asyncio, "sleep", fake_sleep
-    ), mock.patch.object(presence, "YOLO", lambda _path: FakeModel(seen=True)):
+    ):
         try:
             asyncio.run(watch_module.watch(config_with(None)))
         except KeyboardInterrupt:
@@ -944,10 +986,11 @@ CHECKS = [
     check_detector_fires_on_moving_rectangle,
     check_event_frame_is_annotated_without_touching_the_source,
     check_cooldown_suppresses_second_event,
-    check_presence_does_not_fire_before_timeout,
+    check_one_empty_sweep_does_not_fire_an_alert,
     check_presence_fires_once_on_going_absent,
     check_presence_returns_promptly,
-    check_presence_throttles_inference,
+    check_a_sweep_cut_short_is_not_evidence_of_an_empty_enclosure,
+    check_presence_alert_carries_the_frame_she_was_most_visible_in,
     check_ntfy_builds_the_right_request,
     check_history_builds_the_right_request,
     check_snapshot_writes_a_readable_jpg,
