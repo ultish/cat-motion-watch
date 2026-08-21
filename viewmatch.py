@@ -182,13 +182,13 @@ class ViewWatcher:
     def _settling(self, frame: np.ndarray, gray: np.ndarray, now: float) -> ViewEvent | None:
         """Wait for the picture to stop moving, not for it to match anything.
 
-        The obvious test, "is it still far from the baseline", never comes back
-        true: a camera parked somewhere new differs from its old baseline for
-        good, so that timer would reset forever and never rebaseline. What
-        settling actually asks is whether the view has stopped changing, which is
-        a question about recent frames. Each frame that has moved a
-        reposition-sized distance from the anchor re-anchors and restarts the
-        clock, so someone still nudging the camera keeps holding it open.
+        The obvious test is "has it stopped differing from the baseline", and it
+        never once comes back true: a camera parked somewhere new differs from
+        its old baseline permanently, so that timer resets forever and nothing is
+        ever adopted. What settling actually asks is whether the view has stopped
+        changing, which is a question about recent frames. Every frame that has
+        moved a reposition-sized distance from the anchor re-anchors and restarts
+        the clock, so someone still nudging the camera keeps holding it open.
         """
         assert self._settle_anchor is not None and self._settle_deadline is not None
         if changed_fraction(gray, self._settle_anchor) >= self._reposition_fraction:

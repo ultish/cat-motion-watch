@@ -15,8 +15,8 @@ DILATE_ITERATIONS = 2
 
 # The camera burns a date/time string into the top-left corner. Motion diffs
 # against a running average, so only the digit that just ticked differs and the
-# blob is far too small to clear any sane threshold. Occupancy diffs against a
-# baseline captured hours or days earlier, where every digit differs at once.
+# blob is far too small to clear any sane threshold. View matching diffs against
+# a baseline frame that can be hours old, where every digit differs at once.
 # Measured on a real frame from this camera, that produces a 0.418% blob, the
 # same order as the 0.5% a real cat has to clear. Blanking the band in both
 # images removes the whole failure mode instead of hiding it under a threshold.
