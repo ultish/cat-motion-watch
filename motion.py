@@ -8,6 +8,8 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from framediff import largest_change, prepare
+
 # `label` is the seam for a later object-detection pass. A classifier with the
 # signature `classify(frame, bbox) -> str | None` would run between detection
 # and notification and fill it in. Nothing implements that today.
@@ -45,28 +47,27 @@ class MotionDetector:
         self._reference: np.ndarray | None = None
         self._last_event_clock: float | None = None
 
+    def reset(self) -> None:
+        """Forget the reference frame, so the next frame reseeds it.
+
+        A presence sweep slews the camera through six positions. The reference
+        built before it describes a view the camera is no longer pointing at, so
+        without this the first frame back at home diffs against the wrong scene
+        and reports the camera's own travel as motion.
+        """
+        self._reference = None
+
     def process(self, frame: np.ndarray) -> MotionEvent | None:
-        gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (21, 21), 0)
+        gray = prepare(frame)
 
         if self._reference is None:
             self._reference = gray.astype(np.float32)
             return None
 
-        delta = cv2.absdiff(gray, cv2.convertScaleAbs(self._reference))
+        change = largest_change(gray, cv2.convertScaleAbs(self._reference))
         cv2.accumulateWeighted(gray, self._reference, self._alpha)
 
-        thresholded = cv2.threshold(delta, 25, 255, cv2.THRESH_BINARY)[1]
-        thresholded = cv2.dilate(thresholded, None, iterations=2)
-        contours, _ = cv2.findContours(
-            thresholded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        if not contours:
-            return None
-
-        largest = max(contours, key=cv2.contourArea)
-        height, width = gray.shape
-        area_fraction = cv2.contourArea(largest) / (height * width)
-        if area_fraction < self._min_area_fraction:
+        if change is None or change.area_fraction < self._min_area_fraction:
             return None
 
         # The cooldown runs off the monotonic clock, not the wall clock, so a
@@ -77,15 +78,14 @@ class MotionDetector:
                 return None
 
         self._last_event_clock = clock
-        x, y, w, h = cv2.boundingRect(largest)
-        # Marking up a copy, not the caller's frame: the presence detector runs
-        # on the same frame later in the watch loop and must see clean pixels,
-        # not a green rectangle YOLO would have to interpret.
+        x, y, w, h = change.bbox
+        # Marking up a copy, not the caller's frame: the same frame is still in
+        # flight elsewhere in the watch loop and must see clean pixels.
         annotated = frame.copy()
         cv2.rectangle(annotated, (x, y), (x + w, y + h), (0, 255, 0), 3)
         return MotionEvent(
             timestamp=datetime.now(),
             frame=annotated,
-            area_fraction=area_fraction,
-            bbox=(int(x), int(y), int(w), int(h)),
+            area_fraction=change.area_fraction,
+            bbox=change.bbox,
         )
