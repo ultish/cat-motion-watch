@@ -1,5 +1,6 @@
 .env
 snapshots/
+debug/
 __pycache__/
 *.py[cod]
 .venv/
@@ -7,3 +8,4 @@ venv/
 env/
 ENV/
 baselines/
+baseline.jpg

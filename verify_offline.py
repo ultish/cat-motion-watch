@@ -11,8 +11,6 @@ import os
 import signal
 import tempfile
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,23 +23,12 @@ import numpy as np
 
 import config
 import notify
-import presence
-import ptz
 import viewmatch
 import watch as watch_module
 import whep
 from config import Config
 from framediff import changed_fraction, largest_change, mask_overlay, prepare
 from motion import MotionDetector, MotionEvent
-from occupancy import (
-    BaselineSet,
-    PositionCheck,
-    OccupancyError,
-    OccupancySweeper,
-    SweepResult,
-    baseline_path,
-    load_baselines,
-)
 from ptz import PtzClient, PtzError
 from notify import (
     Alert,
@@ -50,7 +37,6 @@ from notify import (
     SnapshotNotifier,
     TerminalNotifier,
 )
-from presence import PresenceDetector, PresenceEvent
 from viewmatch import ViewWatcher
 from watch import build_notifiers, dispatch
 from whep import WhepStream
@@ -89,11 +75,12 @@ def check_config_defaults() -> None:
     assert cfg.snapshot_dir == Path("./snapshots"), cfg.snapshot_dir
     assert cfg.motion_cooldown_seconds == 20.0, cfg.motion_cooldown_seconds
     assert cfg.motion_area_fraction == 0.005, cfg.motion_area_fraction
-    assert cfg.presence_absent_timeout_seconds == 900.0, cfg.presence_absent_timeout_seconds
-    assert cfg.presence_sweep_interval_seconds == 300.0, cfg.presence_sweep_interval_seconds
-    assert cfg.presence_occupancy_area_fraction == 0.005, cfg.presence_occupancy_area_fraction
-    assert cfg.presence_occupancy_min_solidity == 0.85, cfg.presence_occupancy_min_solidity
-    assert cfg.baseline_dir == Path("./baselines"), cfg.baseline_dir
+    assert cfg.view_reposition_fraction == 0.25, cfg.view_reposition_fraction
+    assert cfg.view_reposition_hold_seconds == 2.0, cfg.view_reposition_hold_seconds
+    assert cfg.view_settle_seconds == 60.0, cfg.view_settle_seconds
+    assert cfg.view_differs_area_fraction == 0.02, cfg.view_differs_area_fraction
+    assert cfg.view_differs_hold_seconds == 120.0, cfg.view_differs_hold_seconds
+    assert cfg.baseline_path == Path("./baseline.jpg"), cfg.baseline_path
     assert cfg.history_url is None, cfg.history_url
     assert cfg.history_ingest_token is None, cfg.history_ingest_token
     assert cfg.ptz_origin == "https://sprlive.pawshotel.au", cfg.ptz_origin
@@ -110,11 +97,12 @@ def check_config_parses_strings_to_types() -> None:
         "SNAPSHOT_DIR": "/tmp/shots",
         "MOTION_COOLDOWN_SECONDS": "2.5",
         "MOTION_AREA_FRACTION": "0.01",
-        "PRESENCE_ABSENT_TIMEOUT_SECONDS": "90",
-        "PRESENCE_SWEEP_INTERVAL_SECONDS": "120",
-        "PRESENCE_OCCUPANCY_AREA_FRACTION": "0.02",
-        "PRESENCE_OCCUPANCY_MIN_SOLIDITY": "0.7",
-        "BASELINE_DIR": "/tmp/baselines",
+        "VIEW_REPOSITION_FRACTION": "0.4",
+        "VIEW_REPOSITION_HOLD_SECONDS": "3",
+        "VIEW_SETTLE_SECONDS": "90",
+        "VIEW_DIFFERS_AREA_FRACTION": "0.03",
+        "VIEW_DIFFERS_HOLD_SECONDS": "45",
+        "BASELINE_PATH": "/tmp/baseline.jpg",
         "HISTORY_URL": "https://cat-cam-history.example.workers.dev/",
         "HISTORY_INGEST_TOKEN": "test-ingest-token",
         "PTZ_ORIGIN": "https://sprlive.example.invalid/",
@@ -132,21 +120,20 @@ def check_config_parses_strings_to_types() -> None:
     assert isinstance(cfg.motion_cooldown_seconds, float), type(cfg.motion_cooldown_seconds)
     assert cfg.motion_cooldown_seconds == 2.5, cfg.motion_cooldown_seconds
     assert cfg.motion_area_fraction == 0.01, cfg.motion_area_fraction
-    assert isinstance(cfg.presence_absent_timeout_seconds, float), type(
-        cfg.presence_absent_timeout_seconds
-    )
-    assert cfg.presence_absent_timeout_seconds == 90.0, cfg.presence_absent_timeout_seconds
-    assert cfg.presence_sweep_interval_seconds == 120.0, cfg.presence_sweep_interval_seconds
-    assert cfg.presence_occupancy_area_fraction == 0.02, cfg.presence_occupancy_area_fraction
-    assert cfg.presence_occupancy_min_solidity == 0.7, cfg.presence_occupancy_min_solidity
-    assert cfg.baseline_dir == Path("/tmp/baselines"), cfg.baseline_dir
+    assert isinstance(cfg.view_settle_seconds, float), type(cfg.view_settle_seconds)
+    assert cfg.view_reposition_fraction == 0.4, cfg.view_reposition_fraction
+    assert cfg.view_reposition_hold_seconds == 3.0, cfg.view_reposition_hold_seconds
+    assert cfg.view_settle_seconds == 90.0, cfg.view_settle_seconds
+    assert cfg.view_differs_area_fraction == 0.03, cfg.view_differs_area_fraction
+    assert cfg.view_differs_hold_seconds == 45.0, cfg.view_differs_hold_seconds
+    assert cfg.baseline_path == Path("/tmp/baseline.jpg"), cfg.baseline_path
     assert cfg.history_url == "https://cat-cam-history.example.workers.dev", cfg.history_url
     assert cfg.history_ingest_token == "test-ingest-token", cfg.history_ingest_token
     print(f"  parsed: cooldown={cfg.motion_cooldown_seconds!r} area={cfg.motion_area_fraction!r}")
     print(
-        f"  parsed: absent_timeout={cfg.presence_absent_timeout_seconds!r}"
-        f" sweep_interval={cfg.presence_sweep_interval_seconds!r}"
-        f" occupancy_area={cfg.presence_occupancy_area_fraction!r}"
+        f"  parsed: reposition={cfg.view_reposition_fraction!r}"
+        f" settle={cfg.view_settle_seconds!r}"
+        f" differs={cfg.view_differs_area_fraction!r}"
     )
     print(f"  parsed: history_url={cfg.history_url!r}")
     assert cfg.ptz_origin == "https://sprlive.example.invalid", cfg.ptz_origin
@@ -258,186 +245,12 @@ class FakeClock:
         self.now += seconds
 
 
-def check_motion_reference_reset_stops_a_post_sweep_false_alarm() -> None:
-    # The camera does not come back from a sweep pointing exactly where it left.
-    # Measured on the real camera: about 35px of pan per sweep, which against the
-    # pre-sweep reference reads as 17% of the frame moving. Modelled here by
-    # shifting the scene, since the offline checks carry no captured frames.
-    scene = textured_frame()
-    drifted = np.roll(scene, 35, axis=1)
-
-    stale = seeded_detector(cooldown_seconds=0.0)
-    for _ in range(10):
-        stale.process(scene)
-    without_reset = stale.process(drifted)
-
-    fresh = seeded_detector(cooldown_seconds=0.0)
-    for _ in range(10):
-        fresh.process(scene)
-    # What watch.py does the moment a sweep returns home.
-    fresh.reset()
-    first_back = fresh.process(drifted)
-    second_back = fresh.process(drifted)
-
-    assert without_reset is not None, "the drift model is too weak to fire at all"
-    assert first_back is None, f"reset() did not suppress the false alarm: {first_back}"
-    assert second_back is None, f"the reseeded reference still fired: {second_back}"
-    print(f"  35px of return drift, stale reference: fires at {without_reset.area_fraction:.1%}")
-    print(f"  same frames after reset():             {first_back} then {second_back}")
-
-
-def sweep_of(seen: bool, complete: bool = True, positions: int = 6) -> SweepResult:
-    """A sweep result with no camera and no image work behind it."""
-    checks = tuple(
-        PositionCheck(
-            position=position,
-            frame=synthetic_frame(RECT if seen else None),
-            area_fraction=0.02 if seen else 0.0001,
-            solidity=0.95 if seen else 0.4,
-            occupied=seen,
-        )
-        for position in ptz.SWEEP_ORDER[:positions]
-    )
-    return SweepResult(checks=checks, complete=complete)
-
-
-@contextmanager
-def fake_presence(
-    clock: FakeClock, absent_timeout_seconds: float = 900.0
-) -> Iterator[PresenceDetector]:
-    with mock.patch.object(presence.time, "monotonic", clock):
-        yield PresenceDetector(absent_timeout_seconds=absent_timeout_seconds)
-
-
-def check_one_empty_sweep_does_not_fire_an_alert() -> None:
-    clock = FakeClock()
-    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
-        # Sweeps are 300s apart, so the first two empty ones fall short of the
-        # 900s timeout. Firing on a single empty sweep is the exact failure this
-        # guards: she is often just out of shot of all six angles for a while.
-        events = []
-        for _ in range(3):
-            clock.advance(300.0)
-            events.append(detector.record_sweep(sweep_of(seen=False)))
-
-    assert events[:2] == [None, None], events[:2]
-    assert events[2] is not None and events[2].kind == "cat_missing", events[2]
-    assert events[2].absent_seconds == 900.0, events[2].absent_seconds
-    print(f"  empty sweeps at 300s and 600s: {events[:2]}")
-    print(f"  third at 900s: {events[2].title}: {events[2].describe()}")
-
-
-def check_presence_fires_once_on_going_absent() -> None:
-    clock = FakeClock()
-    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
-        clock.advance(901.0)
-        events = [detector.record_sweep(sweep_of(seen=False))]
-        for _ in range(50):
-            clock.advance(300.0)
-            events.append(detector.record_sweep(sweep_of(seen=False)))
-
-    fired = [event for event in events if event is not None]
-    assert len(fired) == 1, [event.kind for event in fired]
-    assert events[0] is fired[0], "the event did not come from the timeout-crossing sweep"
-    assert fired[0].kind == "cat_missing", fired[0].kind
-    assert fired[0].absent_seconds == 901.0, fired[0].absent_seconds
-
-    print(f"  51 empty sweeps over {901 + 50 * 300}s -> exactly {len(fired)} event")
-    print(f"  {fired[0].title}: {fired[0].describe()}")
-
-
-def check_presence_returns_promptly() -> None:
-    clock = FakeClock()
-    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
-        clock.advance(901.0)
-        missing = detector.record_sweep(sweep_of(seen=False))
-        assert missing is not None and missing.kind == "cat_missing", missing
-
-        clock.advance(4.0)
-        returned = detector.record_sweep(sweep_of(seen=True))
-
-    assert returned is not None, "the return did not fire, it waited for another timeout"
-    assert returned.kind == "cat_returned", returned.kind
-    assert returned.absent_seconds == 905.0, returned.absent_seconds
-    assert "15m 05s" in returned.describe(), returned.describe()
-
-    print(f"  {missing.title}: {missing.describe()}")
-    print(f"  next sweep finds her -> {returned.title}: {returned.describe()}")
-
-
-def check_a_sweep_cut_short_is_not_evidence_of_an_empty_enclosure() -> None:
-    clock = FakeClock()
-    with fake_presence(clock, absent_timeout_seconds=900.0) as detector:
-        # A dropped stream aborts sweeps for an hour. None of them found her,
-        # but none of them finished looking either, so none may fire an alert.
-        aborted = []
-        for _ in range(12):
-            clock.advance(300.0)
-            aborted.append(detector.record_sweep(sweep_of(seen=False, complete=False, positions=2)))
-        assert detector.state is presence.PresenceState.PRESENT, detector.state
-
-        # An aborted sweep that did find her is still good news and still counts.
-        found = detector.record_sweep(sweep_of(seen=True, complete=False, positions=1))
-        # Nothing at all captured is not a data point either way.
-        nothing = detector.record_sweep(sweep_of(seen=False, complete=False, positions=0))
-
-        clock.advance(901.0)
-        finally_fired = detector.record_sweep(sweep_of(seen=False, complete=True))
-
-    assert aborted == [None] * 12, aborted
-    assert found is None and nothing is None, (found, nothing)
-    assert finally_fired is not None and finally_fired.kind == "cat_missing", finally_fired
-    assert finally_fired.absent_seconds == 901.0, finally_fired.absent_seconds
-    print("  12 aborted empty sweeps over 3600s fired nothing, state stayed PRESENT")
-    print(f"  one complete empty sweep 901s later -> {finally_fired.title}")
-
-
-def check_presence_alert_carries_the_frame_she_was_most_visible_in() -> None:
-    clock = FakeClock()
-    checks = tuple(
-        PositionCheck(
-            position=position,
-            frame=synthetic_frame(),
-            area_fraction=fraction,
-            solidity=0.95,
-            occupied=fraction >= 0.005,
-        )
-        for position, fraction in zip(ptz.SWEEP_ORDER, [0.0, 0.001, 0.03, 0.002, 0.0, 0.004])
-    )
-    with fake_presence(clock) as detector:
-        event = detector.record_sweep(SweepResult(checks=checks, complete=True))
-    assert event is None, event
-
-    with fake_presence(clock, absent_timeout_seconds=1.0) as detector:
-        clock.advance(2.0)
-        missing = detector.record_sweep(
-            SweepResult(
-                checks=tuple(c for c in checks if not c.occupied), complete=True
-            )
-        )
-
-    assert missing is not None, "a complete empty sweep past the timeout fired nothing"
-    assert missing.frame is checks[5].frame, "the alert did not carry the closest-call frame"
-    closest = checks[5]
-    print(f"  {closest.position} at {closest.area_fraction:.2%} was the closest call"
-          f" of the empty sweep, and is the frame the alert carries")
-
-
 def synthetic_event() -> MotionEvent:
     return MotionEvent(
         timestamp=datetime(2026, 8, 20, 14, 30, 5),
         frame=synthetic_frame(RECT),
         area_fraction=0.0368,
         bbox=RECT,
-    )
-
-
-def synthetic_presence_event() -> PresenceEvent:
-    return PresenceEvent(
-        timestamp=datetime(2026, 8, 20, 14, 35, 7),
-        frame=synthetic_frame(),
-        kind="cat_missing",
-        absent_seconds=303.0,
     )
 
 
@@ -466,18 +279,28 @@ def check_ntfy_builds_the_right_request() -> None:
     print(f"  headers: {headers}")
 
 
+def synthetic_view_event(kind: str = "view_differs") -> viewmatch.ViewEvent:
+    return viewmatch.ViewEvent(
+        timestamp=datetime(2026, 8, 20, 14, 35, 7),
+        frame=synthetic_frame(MOVED_RECT),
+        kind=kind,
+        area_fraction=0.031,
+        held_seconds=180.0,
+    )
+
+
 def check_history_builds_the_right_request() -> None:
     event = synthetic_event()
-    presence_event = synthetic_presence_event()
+    view_event = synthetic_view_event()
     origin = "https://cat-cam-history.example.workers.dev"
     token = "test-ingest-token"
     with mock.patch.object(notify.requests, "post") as post:
         post.return_value.json.return_value = {"key": "events/x.jpg", "evicted": 0}
         HistoryNotifier(origin, token).notify(event)
-        HistoryNotifier(origin, token).notify(presence_event)
+        HistoryNotifier(origin, token).notify(view_event)
 
     assert post.call_count == 2, post.call_count
-    motion_call, missing_call = post.call_args_list
+    motion_call, view_call = post.call_args_list
     assert motion_call.args[0] == f"{origin}/ingest", motion_call.args[0]
     body = motion_call.kwargs["data"]
     headers = motion_call.kwargs["headers"]
@@ -490,13 +313,13 @@ def check_history_builds_the_right_request() -> None:
     assert headers["X-Alert-Timestamp"].startswith("2026-08-20T14:30:05"), headers[
         "X-Alert-Timestamp"
     ]
-    assert missing_call.kwargs["headers"]["X-Alert-Kind"] == "cat_missing"
+    assert view_call.kwargs["headers"]["X-Alert-Kind"] == "view_differs"
 
     decoded = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
     assert decoded.shape == event.frame.shape, (decoded.shape, event.frame.shape)
     print(f"  POST {motion_call.args[0]}")
     print(f"  motion kind={headers['X-Alert-Kind']} ts={headers['X-Alert-Timestamp']}")
-    print(f"  presence kind={missing_call.kwargs['headers']['X-Alert-Kind']}")
+    print(f"  view kind={view_call.kwargs['headers']['X-Alert-Kind']}")
 
 
 def check_snapshot_writes_a_readable_jpg() -> None:
@@ -518,44 +341,6 @@ def check_snapshot_writes_a_readable_jpg() -> None:
         print(f"  cv2.imread round-trip: {reloaded.shape} == {event.frame.shape}")
 
 
-def check_presence_event_satisfies_the_alert_protocol() -> None:
-    alerts: list[Alert] = [synthetic_event(), synthetic_presence_event()]
-
-    with tempfile.TemporaryDirectory() as tmp:
-        snapshot_dir = Path(tmp) / "snapshots"
-        notifiers = [
-            TerminalNotifier(),
-            SnapshotNotifier(snapshot_dir),
-            NtfyNotifier(FAKE_TOPIC),
-            HistoryNotifier("https://example.invalid", "token"),
-        ]
-        with mock.patch.object(notify.requests, "put") as put, mock.patch.object(
-            notify.requests, "post"
-        ) as post:
-            post.return_value.json.return_value = {"key": "events/x.jpg", "evicted": 0}
-            for alert in alerts:
-                for notifier in notifiers:
-                    notifier.notify(alert)
-        written = sorted(path.name for path in snapshot_dir.glob("*.jpg"))
-
-    assert put.call_count == 2, put.call_count
-    assert post.call_count == 2, post.call_count
-    assert [call.kwargs["headers"]["X-Alert-Kind"] for call in post.call_args_list] == [
-        "motion",
-        "cat_missing",
-    ]
-    headers = [call.kwargs["headers"] for call in put.call_args_list]
-    assert [header["Title"] for header in headers] == ["Cat motion", "Cat missing"], headers
-    assert [header["Message"] for header in headers] == [a.describe() for a in alerts], headers
-    assert headers[1]["Message"] == (
-        "no change from the empty baseline at any position for 5m 03s"
-    ), headers[1]
-    assert written == ["20260820-143005-000000.jpg", "20260820-143507-000000.jpg"], written
-
-    print(f"  one notifier stack, no branching, drove {[type(a).__name__ for a in alerts]}")
-    print(f"  snapshots: {written}")
-
-
 def config_with(
     ntfy_topic: str | None,
     history_url: str | None = None,
@@ -567,11 +352,12 @@ def config_with(
         snapshot_dir=Path("/tmp/shots"),
         motion_cooldown_seconds=20.0,
         motion_area_fraction=0.005,
-        presence_absent_timeout_seconds=900.0,
-        presence_sweep_interval_seconds=300.0,
-        presence_occupancy_area_fraction=0.005,
-        presence_occupancy_min_solidity=0.85,
-        baseline_dir=Path("/tmp/baselines-does-not-exist"),
+        view_reposition_fraction=0.25,
+        view_reposition_hold_seconds=2.0,
+        view_settle_seconds=60.0,
+        view_differs_area_fraction=0.02,
+        view_differs_hold_seconds=120.0,
+        baseline_path=Path("/tmp/baseline-does-not-exist.jpg"),
         history_url=history_url,
         history_ingest_token=history_ingest_token,
         ptz_origin="https://sprlive.pawshotel.au",
@@ -733,56 +519,6 @@ def check_ptz_rejects_bad_direction_and_failed_login() -> None:
     else:
         raise AssertionError("failed login did not raise")
     print("  unknown direction raises locally; failed login raises PtzError")
-
-
-def textured_frame() -> np.ndarray:
-    """A frame with real structure in it, not a flat fill.
-
-    A flat background makes the occupancy diff look better than it is: anything
-    at all stands out against it. Wood grain, pegboard holes and mesh are what
-    this camera actually sees, so the check runs against noise of that order.
-    """
-    rng = np.random.default_rng(20260821)
-    frame = rng.integers(60, 180, (FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
-    return cv2.GaussianBlur(frame, (9, 9), 0)
-
-
-def check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one() -> None:
-    """The property the occupancy gate rests on, with the shapes built to order.
-
-    Real camera drift is not simulated here and cannot be: a shifted synthetic
-    scene ghosts nothing like a shifted real one, because regular grids and
-    random noise both misbehave, in opposite directions. What is checkable
-    offline is the ranking itself, so the comb below is deliberately larger in
-    area than the patch and deliberately mostly holes. The real drift numbers
-    are in the README, measured against real baselines.
-    """
-    base = textured_frame()
-    reference = mask_overlay(prepare(base))
-
-    comb = base.copy()
-    cv2.line(comb, (400, 300), (800, 300), (20, 20, 20), 7)
-    for x in range(400, 801, 50):
-        cv2.line(comb, (x, 300), (x, 560), (20, 20, 20), 7)
-
-    patch = base.copy()
-    patch[300:450, 500:700] = 20
-
-    sparse = largest_change(mask_overlay(prepare(comb)), reference)
-    filled = largest_change(mask_overlay(prepare(patch)), reference)
-    assert sparse is not None and filled is not None
-
-    assert sparse.area_fraction > filled.area_fraction, (
-        "the sparse shape was meant to be the bigger one",
-        sparse.area_fraction, filled.area_fraction,
-    )
-    assert filled.solidity > 0.9, filled.solidity
-    assert sparse.solidity < 0.5, sparse.solidity
-    assert 0.0 <= sparse.solidity <= 1.0 and 0.0 <= filled.solidity <= 1.0
-
-    print(f"  comb:  area={sparse.area_fraction:.4f} solidity={sparse.solidity:.3f}")
-    print(f"  patch: area={filled.area_fraction:.4f} solidity={filled.solidity:.3f}")
-    print("  area alone ranks the comb first; solidity ranks the patch first")
 
 
 def enclosure_frame() -> np.ndarray:
@@ -973,20 +709,39 @@ def check_a_reposition_waits_out_the_settle_timer_then_rebaselines() -> None:
 def check_view_event_satisfies_the_alert_protocol() -> None:
     events = [
         viewmatch.ViewEvent(
-            timestamp=datetime(2026, 8, 21, 14, 30, 5),
+            timestamp=datetime(2026, 8, 21, 14, 30, 5 + offset),
             frame=synthetic_frame(RECT),
             kind=kind,
             area_fraction=0.031,
             held_seconds=180.0,
         )
-        for kind in ("view_rebaselined", "view_differs", "view_matches")
+        for offset, kind in enumerate(
+            ("view_rebaselined", "view_differs", "view_matches")
+        )
     ]
     alerts: list[Alert] = list(events)
 
-    with mock.patch.object(notify.requests, "put") as put:
-        for alert in alerts:
-            NtfyNotifier(FAKE_TOPIC).notify(alert)
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot_dir = Path(tmp) / "snapshots"
+        notifiers = [
+            TerminalNotifier(),
+            SnapshotNotifier(snapshot_dir),
+            NtfyNotifier(FAKE_TOPIC),
+            HistoryNotifier("https://example.invalid", "token"),
+        ]
+        with mock.patch.object(notify.requests, "put") as put, mock.patch.object(
+            notify.requests, "post"
+        ) as post:
+            post.return_value.json.return_value = {"key": "events/x.jpg", "evicted": 0}
+            for alert in alerts:
+                for notifier in notifiers:
+                    notifier.notify(alert)
+        written = sorted(path.name for path in snapshot_dir.glob("*.jpg"))
 
+    assert len(written) == 3, written
+    assert [c.kwargs["headers"]["X-Alert-Kind"] for c in post.call_args_list] == [
+        "view_rebaselined", "view_differs", "view_matches",
+    ]
     headers = [call.kwargs["headers"] for call in put.call_args_list]
     assert [h["Title"] for h in headers] == [
         "Camera view reset", "View no longer matches", "View matches again",
@@ -995,230 +750,18 @@ def check_view_event_satisfies_the_alert_protocol() -> None:
     assert headers[0]["Message"] == (
         "camera view reset, new baseline captured after 3m 00s settling"
     ), headers[0]
-    assert "cat" not in " ".join(h["Message"] for h in headers).lower(), (
-        "the wording claims presence detection, which this is not", headers,
-    )
+    # The wording is the feature here. This signal cannot tell a cat that left
+    # from a cat that moved, so any of these words would be a claim it cannot
+    # back, and a future reader would inherit the overclaim from the alert text.
+    prose = " ".join(h["Title"] + " " + h["Message"] for h in headers).lower()
+    for overclaim in ("cat", "missing", "present", "absent", "empty", "pepper"):
+        assert overclaim not in prose, (overclaim, prose)
     for call in put.call_args_list:
         assert call.kwargs["data"].startswith(JPEG_MAGIC)
 
     for header in headers:
         print(f"  {header['Title']}: {header['Message']}")
-
-
-def _sweeper_over(
-    baseline: np.ndarray,
-    min_area_fraction: float = 0.005,
-    min_solidity: float = 0.85,
-):
-    grays = {p: mask_overlay(prepare(baseline)) for p in ptz.SWEEP_ORDER}
-    return OccupancySweeper(
-        ptz=mock.Mock(), baselines=BaselineSet(grays=grays),
-        min_area_fraction=min_area_fraction,
-        min_solidity=min_solidity,
-    )
-
-
-def check_occupancy_tells_a_matching_frame_from_a_changed_one() -> None:
-    baseline = textured_frame()
-    sweeper = _sweeper_over(baseline)
-
-    # A JPEG round trip is what a real baseline goes through on its way to disk,
-    # so the "unchanged" case has to survive that loss, not just compare a frame
-    # against itself in memory.
-    encoded = cv2.imdecode(
-        np.frombuffer(cv2.imencode(".jpg", baseline)[1].tobytes(), dtype=np.uint8),
-        cv2.IMREAD_COLOR,
-    )
-
-    occupied_frame = baseline.copy()
-    occupied_frame[300:450, 500:700] = 20
-
-    unchanged = sweeper.check_frame("home", encoded)
-    changed = sweeper.check_frame("home", occupied_frame)
-
-    assert not unchanged.occupied, f"a baseline round trip read as occupied: {unchanged}"
-    assert changed.occupied, f"a 150x200 dark patch read as empty: {changed}"
-    assert changed.area_fraction > unchanged.area_fraction * 10 + 0.004, (
-        unchanged.area_fraction, changed.area_fraction,
-    )
-    print(f"  baseline through JPEG: {unchanged.area_fraction:.5f} -> occupied={unchanged.occupied}")
-    print(f"  200x150 patch added:   {changed.area_fraction:.5f} -> occupied={changed.occupied}")
-
-
-def check_occupancy_needs_area_and_solidity_together() -> None:
-    """A big sparse change is not a cat, however much of the frame it covers."""
-    baseline = textured_frame()
-    sweeper = _sweeper_over(baseline)
-
-    sparse = baseline.copy()
-    cv2.line(sparse, (400, 300), (800, 300), (20, 20, 20), 7)
-    for x in range(400, 801, 50):
-        cv2.line(sparse, (x, 300), (x, 560), (20, 20, 20), 7)
-
-    solid = baseline.copy()
-    solid[300:450, 500:700] = 20
-
-    scattered = sweeper.check_frame("home", sparse)
-    blob = sweeper.check_frame("home", solid)
-
-    assert scattered.area_fraction > blob.area_fraction, (
-        "the sparse frame was meant to change more of the frame",
-        scattered.area_fraction, blob.area_fraction,
-    )
-    assert scattered.area_fraction >= 0.005, scattered.area_fraction
-    assert not scattered.occupied, f"a sparse change read as a cat: {scattered}"
-    assert blob.occupied, f"a solid cat-sized blob read as empty: {blob}"
-
-    # Same frame, solidity gate opened up: it is the gate doing the work above,
-    # not the area threshold quietly rejecting it for some other reason.
-    permissive = _sweeper_over(baseline, min_solidity=0.0).check_frame("home", sparse)
-    assert permissive.occupied, permissive
-
-    print(f"  sparse: area={scattered.area_fraction:.4f} solidity={scattered.solidity:.3f}"
-          f" -> occupied={scattered.occupied}")
-    print(f"  solid:  area={blob.area_fraction:.4f} solidity={blob.solidity:.3f}"
-          f" -> occupied={blob.occupied}")
-    print("  the same sparse frame at min_solidity=0.0 reads occupied, so the gate is the cause")
-
-
-def check_occupancy_ignores_the_burnt_in_timestamp() -> None:
-    baseline = textured_frame()
-    sweeper = _sweeper_over(baseline)
-
-    # The camera burns a clock into the top-left corner. Against a baseline shot
-    # hours earlier every digit differs at once, so without the mask this frame
-    # would report the enclosure occupied every single sweep, forever.
-    ticked = baseline.copy()
-    ticked[0:34, 8:460] = 255
-
-    check = sweeper.check_frame("home", ticked)
-    unmasked = largest_change(prepare(ticked), prepare(baseline))
-
-    assert not check.occupied, f"the clock overlay read as a cat: {check}"
-    assert check.area_fraction == 0.0, check.area_fraction
-    assert unmasked is not None and unmasked.area_fraction >= 0.005, unmasked
-    print(f"  whole clock band changed: masked {check.area_fraction:.5f} (occupied="
-          f"{check.occupied}), unmasked would have been {unmasked.area_fraction:.5f}")
-
-
-def check_sweep_result_reports_where_she_was_found() -> None:
-    baseline = textured_frame()
-    sweeper = _sweeper_over(baseline)
-
-    frames = {position: baseline.copy() for position in ptz.SWEEP_ORDER}
-    frames["down2"][300:450, 500:700] = 20
-    checks = tuple(sweeper.check_frame(p, f) for p, f in frames.items())
-    found = SweepResult(checks=checks, complete=True)
-    empty = SweepResult(
-        checks=tuple(sweeper.check_frame(p, baseline.copy()) for p in ptz.SWEEP_ORDER),
-        complete=True,
-    )
-
-    assert found.seen and found.occupied_positions == ("down2",), found.occupied_positions
-    assert not empty.seen, empty.describe()
-    assert found.best_frame is frames["down2"], "the alert frame is not the one she is in"
-    print(f"  cat composited at down2 only -> seen={found.seen} at {found.occupied_positions}")
-    print(f"  all six matching baseline    -> seen={empty.seen} ({empty.describe()})")
-
-
-def check_baselines_load_and_report_what_is_missing() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        directory = Path(tmp) / "baselines"
-        assert load_baselines(directory).missing == ptz.SWEEP_ORDER, "an absent dir looked complete"
-
-        directory.mkdir(parents=True)
-        for position in ("home", "up1", "down1"):
-            cv2.imwrite(str(baseline_path(directory, position)), textured_frame())
-        partial = load_baselines(directory)
-
-        assert not partial.complete, partial.missing
-        assert partial.missing == ("down2", "left1", "right1"), partial.missing
-        try:
-            OccupancySweeper(
-                mock.Mock(), partial, min_area_fraction=0.005, min_solidity=0.85
-            )
-        except OccupancyError as error:
-            assert "down2" in str(error), error
-        else:
-            raise AssertionError("a sweeper was built on an incomplete baseline set")
-
-        for position in partial.missing:
-            cv2.imwrite(str(baseline_path(directory, position)), textured_frame())
-        assert load_baselines(directory).complete, load_baselines(directory).missing
-
-    print("  empty dir -> all 6 missing; 3 of 6 -> refuses to build a sweeper; 6 of 6 -> complete")
-
-
-def _recording_client() -> tuple[PtzClient, list[str]]:
-    """A client whose move() records the direction instead of sending it."""
-    issued: list[str] = []
-    client = PtzClient(
-        origin="https://sprlive.example.invalid",
-        cam_id="sd24",
-        username="ptz-user",
-        password="ptz-pass",
-        session=mock.Mock(),
-    )
-    client.move = lambda direction: issued.append(direction)  # type: ignore[method-assign]
-    return client, issued
-
-
-def check_goto_issues_the_exact_inverse_tap_sequence() -> None:
-    journeys = [
-        ("home", "up1", ["up"]),
-        ("home", "down2", ["down", "down"]),
-        ("down2", "home", ["up", "up"]),
-        ("up1", "down2", ["down", "down", "down"]),
-        ("left1", "right1", ["right", "right"]),
-        ("left1", "down2", ["right", "down", "down"]),
-        ("right1", "up1", ["left", "up"]),
-        ("down2", "left1", ["left", "up", "up"]),
-        ("home", "home", []),
-    ]
-
-    for start, target, expected in journeys:
-        client, issued = _recording_client()
-        client.goto(start)
-        issued.clear()
-        client.goto(target)
-
-        assert issued == expected, f"{start}->{target}: {issued} != {expected}"
-        assert client.offset == ptz.POSITIONS[target], (client.offset, target)
-        print(f"  {start:>6} -> {target:<6} {issued}")
-
-    # Two full sweeps back to back must land on exactly the home offset, or the
-    # tracked position has drifted and every later sweep points somewhere else.
-    client, issued = _recording_client()
-    for _ in range(2):
-        for position in ptz.SWEEP_ORDER:
-            client.goto(position)
-        client.goto("home")
-    assert client.offset == (0, 0), client.offset
-    assert len(issued) == 20, len(issued)
-    print(f"  two full sweeps: {len(issued)} taps, ending at offset {client.offset}")
-
-
-def check_goto_refuses_a_position_off_the_calibrated_table() -> None:
-    client, issued = _recording_client()
-    for unsafe in ("down3", "up2", "left2", "diagonal", ""):
-        try:
-            client.goto(unsafe)
-        except ValueError as error:
-            assert "position" in str(error), error
-        else:
-            raise AssertionError(f"accepted {unsafe!r}, which is not calibrated")
-
-    assert issued == [], f"an unknown position still moved the camera: {issued}"
-    assert client.offset == (0, 0), client.offset
-
-    # Every route between two safe positions must stay inside the calibrated box,
-    # or a mid-route tap could hit a stop and silently desync the counter.
-    pans = [pan for pan, _ in ptz.POSITIONS.values()]
-    tilts = [tilt for _, tilt in ptz.POSITIONS.values()]
-    assert (min(pans), max(pans)) == (-1, 1), pans
-    assert (min(tilts), max(tilts)) == (-2, 1), tilts
-    print(f"  rejected 5 uncalibrated names without moving; pan {min(pans)}..{max(pans)},"
-          f" tilt {min(tilts)}..{max(tilts)}")
+    print(f"  one notifier stack drove all three, snapshots: {written}")
 
 
 def check_frames_ends_cleanly_when_the_track_drops() -> None:
@@ -1247,8 +790,8 @@ def check_watch_reconnects_and_keeps_the_same_detectors() -> None:
     sessions: list[tuple[int, int]] = []
     slept: list[float] = []
 
-    async def fake_session(cfg, detector, presence_detector, sweeper, notifiers) -> None:
-        sessions.append((id(detector), id(presence_detector)))
+    async def fake_session(cfg, detector, view, notifiers) -> None:
+        sessions.append((id(detector), id(view)))
         if len(sessions) == 3:
             raise KeyboardInterrupt
 
@@ -1269,88 +812,83 @@ def check_watch_reconnects_and_keeps_the_same_detectors() -> None:
     assert slept == [watch_module.RECONNECT_DELAY_SECONDS] * 2, slept
 
     print(f"  a dropped session reconnected {len(sessions)} times, sleeping {slept}")
-    print("  same MotionDetector and PresenceDetector objects every time, so the")
-    print("  absence clock counts through the outage instead of restarting")
+    print("  same MotionDetector and ViewWatcher objects every time, so the")
+    print("  differs debounce counts through the outage instead of restarting")
 
 
-def check_a_sweep_pulls_from_the_one_live_stream_and_motion_skips_those_frames() -> None:
-    """The whole asyncio seam, without a camera.
+def check_the_watch_loop_stops_detecting_motion_while_the_camera_is_moving() -> None:
+    """The whole loop, without a camera: reposition, settle, rebaseline, alert.
 
-    A sweep calls anext() on the same generator the outer `async for` is already
-    driving. If that were reentrant or opened a second connection this would be
-    the check that caught it.
+    A camera being repointed makes most of the frame differ from the last one,
+    which is exactly what MotionDetector is built to shout about. Every frame of
+    a reposition would otherwise arrive as a "Cat motion" alert, so the watch
+    loop has to stop asking it while the view watcher says the picture is moving.
     """
-    served = 0
+    scene = enclosure_frame()
+    moved = _repositioned(scene, 600)
+    script = [scene] * 30 + [moved] * 400 + [scene] * 10
     seen_by_motion: list[int] = []
-    moves: list[str] = []
     resets = 0
+    served = 0
 
-    class CountingTrack:
+    class ScriptedTrack:
         async def recv(self) -> SimpleNamespace:
             nonlocal served
-            served += 1
-            if served > 400:
+            if served >= len(script):
                 raise whep.MediaStreamError("Connection closed")
-            return SimpleNamespace(to_ndarray=lambda format, n=served: n)
+            frame = script[served]
+            served += 1
+            return SimpleNamespace(to_ndarray=lambda format, f=frame: f)
 
     class RecordingDetector:
-        def process(self, frame: int) -> None:
-            seen_by_motion.append(frame)
+        def process(self, frame: np.ndarray) -> None:
+            seen_by_motion.append(served)
             return None
 
         def reset(self) -> None:
             nonlocal resets
             resets += 1
 
-    class RecordingPtz:
-        def goto(self, position: str) -> None:
-            moves.append(position)
-
     stream = WhepStream("https://example.invalid/whep")
-    stream._track = CountingTrack()
+    stream._track = ScriptedTrack()
+    clock = FakeClock()
+    dispatched: list[str] = []
 
-    async def drive() -> None:
-        sweeper = OccupancySweeper(
-            ptz=RecordingPtz(),
-            baselines=BaselineSet(grays={p: None for p in ptz.SWEEP_ORDER}),
-            min_area_fraction=0.005,
-            min_solidity=0.85,
-            settle_seconds=0.0,
-        )
-        sweeper.check_frame = lambda position, frame: PositionCheck(
-            position, frame, 0.0, 0.0, False
-        )
-        detector = RecordingDetector()
-        cfg = config_with(None)
-        # Zero interval sweeps on every pass, so the alternation between loop
-        # frames and swept frames is visible instead of having to be waited for.
-        object.__setattr__(cfg, "presence_sweep_interval_seconds", 0.0)
+    async def recording_dispatch(notifiers, alert) -> None:
+        dispatched.append(alert.kind)
 
-        with mock.patch.object(WhepStream, "connect", lambda self: asyncio.sleep(0)), \
-             mock.patch.object(WhepStream, "close", lambda self: asyncio.sleep(0)), \
-             mock.patch.object(watch_module, "WhepStream", lambda url: stream):
-            await watch_module.stream_session(
-                cfg, detector, PresenceDetector(900.0), sweeper, []
-            )
+    with tempfile.TemporaryDirectory() as tmp:
+        watcher = _watcher(Path(tmp), clock)
 
-    async def run() -> None:
-        try:
-            await asyncio.wait_for(drive(), timeout=20)
-        except (StopAsyncIteration, RuntimeError):
-            pass
+        original = watcher.process
 
-    asyncio.run(run())
+        def ticking(frame):
+            clock.advance(0.5)
+            return original(frame)
 
-    swept = [f for f in range(1, served + 1) if f not in seen_by_motion]
-    assert moves[:7] == [*ptz.SWEEP_ORDER, "home"], moves[:7]
-    assert resets >= 1, "the motion reference was never reset after a sweep"
-    assert swept, "the sweep consumed no frames of its own"
-    assert not set(swept) & set(seen_by_motion), "a swept frame reached motion detection"
-    assert served == len(seen_by_motion) + len(swept), (served, len(seen_by_motion))
+        watcher.process = ticking
 
-    print(f"  one stream served {served} frames: {len(seen_by_motion)} to motion,"
-          f" {len(swept)} consumed by sweeps")
-    print(f"  sweep visited {moves[:7]}, motion reference reset {resets}x")
+        async def drive() -> None:
+            with mock.patch.object(WhepStream, "connect", lambda self: asyncio.sleep(0)), \
+                 mock.patch.object(WhepStream, "close", lambda self: asyncio.sleep(0)), \
+                 mock.patch.object(watch_module, "dispatch", recording_dispatch), \
+                 mock.patch.object(watch_module, "WhepStream", lambda url: stream):
+                await watch_module.stream_session(
+                    config_with(None), RecordingDetector(), watcher, []
+                )
+
+        asyncio.run(drive())
+        persisted = cv2.imread(str(Path(tmp) / "baseline.jpg"))
+
+    assert dispatched == ["view_rebaselined", "view_rebaselined"], dispatched
+    assert resets == 2, f"the motion reference was not reset on rebaseline: {resets}"
+    assert persisted is not None, "no baseline survived the session"
+    skipped = served - len(seen_by_motion)
+    assert skipped > 100, f"only {skipped} frames were withheld from motion detection"
+
+    print(f"  {served} frames served, {len(seen_by_motion)} reached motion detection")
+    print(f"  {skipped} withheld while the view watcher was REPOSITIONING")
+    print(f"  dispatched {dispatched}, motion reference reset {resets}x")
 
 
 def check_relative_location_resolves() -> None:
@@ -1410,37 +948,22 @@ CHECKS = [
     check_detector_fires_on_moving_rectangle,
     check_event_frame_is_annotated_without_touching_the_source,
     check_cooldown_suppresses_second_event,
-    check_motion_reference_reset_stops_a_post_sweep_false_alarm,
-    check_one_empty_sweep_does_not_fire_an_alert,
-    check_presence_fires_once_on_going_absent,
-    check_presence_returns_promptly,
-    check_a_sweep_cut_short_is_not_evidence_of_an_empty_enclosure,
-    check_presence_alert_carries_the_frame_she_was_most_visible_in,
     check_ntfy_builds_the_right_request,
     check_history_builds_the_right_request,
     check_snapshot_writes_a_readable_jpg,
-    check_presence_event_satisfies_the_alert_protocol,
     check_ntfy_absent_without_a_topic,
     check_history_absent_without_url,
     check_dispatch_survives_a_failing_notifier,
     check_ptz_login_then_move,
     check_ptz_rejects_bad_direction_and_failed_login,
-    check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one,
     check_total_changed_area_survives_a_fragmented_difference,
     check_first_run_adopts_what_is_in_frame_and_persists_it,
     check_a_cat_sized_change_is_never_read_as_the_camera_moving,
     check_a_reposition_waits_out_the_settle_timer_then_rebaselines,
     check_view_event_satisfies_the_alert_protocol,
-    check_occupancy_tells_a_matching_frame_from_a_changed_one,
-    check_occupancy_needs_area_and_solidity_together,
-    check_occupancy_ignores_the_burnt_in_timestamp,
-    check_sweep_result_reports_where_she_was_found,
-    check_baselines_load_and_report_what_is_missing,
-    check_goto_issues_the_exact_inverse_tap_sequence,
-    check_goto_refuses_a_position_off_the_calibrated_table,
     check_frames_ends_cleanly_when_the_track_drops,
     check_watch_reconnects_and_keeps_the_same_detectors,
-    check_a_sweep_pulls_from_the_one_live_stream_and_motion_skips_those_frames,
+    check_the_watch_loop_stops_detecting_motion_while_the_camera_is_moving,
     check_relative_location_resolves,
     check_close_is_idempotent_and_survives_a_failing_delete,
     check_ctrl_c_deletes_the_session,

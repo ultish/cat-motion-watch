@@ -50,10 +50,10 @@ class MotionDetector:
     def reset(self) -> None:
         """Forget the reference frame, so the next frame reseeds it.
 
-        A presence sweep slews the camera through six positions. The reference
-        built before it describes a view the camera is no longer pointing at, so
-        without this the first frame back at home diffs against the wrong scene
-        and reports the camera's own travel as motion.
+        Called when the view watcher adopts a new baseline. Anyone can repoint
+        this camera, and the reference built before that describes a view it is
+        no longer aimed at, so without this the first frames at the new position
+        diff against the wrong scene and report the camera's travel as motion.
         """
         self._reference = None
 

@@ -7,7 +7,6 @@ import time
 
 from config import Config
 from motion import MotionDetector
-from occupancy import OccupancySweeper, load_baselines
 from notify import (
     Alert,
     HistoryNotifier,
@@ -16,8 +15,7 @@ from notify import (
     SnapshotNotifier,
     TerminalNotifier,
 )
-from presence import PresenceDetector
-from ptz import PtzClient
+from viewmatch import ViewWatcher
 from whep import WhepStream
 
 log = logging.getLogger("watch")
@@ -40,41 +38,21 @@ def build_notifiers(config: Config) -> list[Notifier]:
     return notifiers
 
 
-def build_sweeper(config: Config) -> OccupancySweeper | None:
-    """The sweeper, or None with one line saying why presence is switched off.
-
-    Built once per process, above the reconnect loop, so the warning appears at
-    startup and not once per sweep interval forever.
-    """
-    if config.ptz_username is None or config.ptz_password is None:
-        log.warning(
-            "PTZ_USERNAME/PTZ_PASSWORD unset, so the camera cannot sweep: "
-            "presence detection is disabled, motion detection is unaffected"
-        )
-        return None
-
-    baselines = load_baselines(config.baseline_dir)
-    if not baselines.complete:
-        # Guessing here would be worse than doing nothing. Without a photo of the
-        # empty enclosure there is no way to tell an empty enclosure from a full
-        # one, and a wrong guess either cries wolf or hides a real absence.
-        log.warning(
-            "no empty-enclosure baseline for %s in %s: presence detection is "
-            "disabled until you run `python capture_baselines.py` at a moment "
-            "the enclosure is confirmed empty. Motion detection is unaffected",
-            ", ".join(baselines.missing),
-            config.baseline_dir,
-        )
-        return None
-
-    log.info("presence sweeps every %.0fs against baselines in %s",
-             config.presence_sweep_interval_seconds, config.baseline_dir)
-    return OccupancySweeper(
-        ptz=PtzClient.from_config(config),
-        baselines=baselines,
-        min_area_fraction=config.presence_occupancy_area_fraction,
-        min_solidity=config.presence_occupancy_min_solidity,
+def build_view_watcher(config: Config) -> ViewWatcher:
+    watcher = ViewWatcher(
+        baseline_path=config.baseline_path,
+        reposition_fraction=config.view_reposition_fraction,
+        reposition_hold_seconds=config.view_reposition_hold_seconds,
+        settle_seconds=config.view_settle_seconds,
+        differs_area_fraction=config.view_differs_area_fraction,
+        differs_hold_seconds=config.view_differs_hold_seconds,
     )
+    if not watcher.has_baseline:
+        log.info(
+            "no baseline at %s, so the first frame of this run becomes one",
+            config.baseline_path,
+        )
+    return watcher
 
 
 async def dispatch(notifiers: list[Notifier], alert: Alert) -> None:
@@ -92,20 +70,17 @@ async def watch(config: Config) -> None:
         min_area_fraction=config.motion_area_fraction,
         cooldown_seconds=config.motion_cooldown_seconds,
     )
-    presence = PresenceDetector(
-        absent_timeout_seconds=config.presence_absent_timeout_seconds,
-    )
-    sweeper = build_sweeper(config)
+    view = build_view_watcher(config)
     notifiers = build_notifiers(config)
     log.info("notifiers: %s", ", ".join(type(n).__name__ for n in notifiers))
 
     # The detectors are built once, above the reconnect loop, and outlive any
-    # single WHEP session. Rebuilding them per session would reset the presence
-    # clock, so a dropped connection would silently postpone a cat_missing
-    # alert by another full timeout instead of counting through the outage.
+    # single WHEP session. Rebuilding them per session would restart the differs
+    # debounce, so a dropped connection would silently postpone an alert by
+    # another full hold instead of counting through the outage.
     while True:
         try:
-            await stream_session(config, detector, presence, sweeper, notifiers)
+            await stream_session(config, detector, view, notifiers)
         except Exception:
             log.exception("stream session failed")
         log.info("reconnecting in %.0fs", RECONNECT_DELAY_SECONDS)
@@ -115,60 +90,40 @@ async def watch(config: Config) -> None:
 async def stream_session(
     config: Config,
     detector: MotionDetector,
-    presence: PresenceDetector,
-    sweeper: OccupancySweeper | None,
+    view: ViewWatcher,
     notifiers: list[Notifier],
 ) -> None:
     async with WhepStream(config.whep_url) as stream:
         frames = 0
         started = last_heartbeat = time.monotonic()
-        next_sweep = started + config.presence_sweep_interval_seconds
-        # Held as an object rather than iterated anonymously so a sweep can pull
-        # its own frames from the same live connection. Opening a second WHEP
-        # session for the sweep would mean two subscribers to one camera.
-        frame_iter = stream.frames()
-        async for frame in frame_iter:
+        async for frame in stream.frames():
             frames += 1
-            event = detector.process(frame)
-            if event is not None:
-                log.info(
-                    "motion: area=%.5f bbox=%s", event.area_fraction, event.bbox
-                )
-                await dispatch(notifiers, event)
+
+            # The view watcher runs first, because its answer decides whether
+            # this frame is worth showing the motion detector at all.
+            view_event = view.process(frame)
+            if view_event is not None:
+                log.info("view: %s", view_event.describe())
+                if view_event.kind == "view_rebaselined":
+                    # The picture has just moved somewhere new. The running
+                    # average the detector built describes a view the camera has
+                    # left, so without this the first frames at the new position
+                    # would read as the camera's own travel.
+                    detector.reset()
+                await dispatch(notifiers, view_event)
+
+            # While the camera is being repointed, every frame differs from the
+            # last over most of its area. That is the picture moving on purpose
+            # and there is nothing in it worth detecting.
+            if not view.repositioning:
+                event = detector.process(frame)
+                if event is not None:
+                    log.info(
+                        "motion: area=%.5f bbox=%s", event.area_fraction, event.bbox
+                    )
+                    await dispatch(notifiers, event)
 
             now = time.monotonic()
-            if sweeper is not None and now >= next_sweep:
-                # The sweep pulls its frames through anext() rather than through
-                # this loop body, so motion detection never sees them. That is
-                # correct: the picture is being slewed on purpose, and every one
-                # of those frames would otherwise read as a whole-frame movement.
-                result = await sweeper.sweep(lambda: anext(frame_iter))
-                log.info("sweep: %s -> found at %s", result.describe(),
-                         result.occupied_positions or "nowhere")
-                if result.all_occupied:
-                    log.warning(
-                        "every position differs from its baseline, which one cat "
-                        "cannot cause: the framing has probably drifted off the "
-                        "baselines. Recapture with `python capture_baselines.py` "
-                        "next time the enclosure is empty"
-                    )
-
-                # The camera has just travelled and come back. The reference the
-                # detector built before the sweep describes a view it is no
-                # longer pointing at, so the first frame home would diff against
-                # a stale scene and report the camera's own travel as motion.
-                detector.reset()
-                next_sweep = time.monotonic() + config.presence_sweep_interval_seconds
-
-                presence_event = presence.record_sweep(result)
-                if presence_event is not None:
-                    log.info(
-                        "presence: %s after %.1fs",
-                        presence_event.kind,
-                        presence_event.absent_seconds,
-                    )
-                    await dispatch(notifiers, presence_event)
-
             if now - last_heartbeat >= HEARTBEAT_SECONDS:
                 log.debug("%d frames, %.1f fps", frames, frames / (now - started))
                 last_heartbeat = now
