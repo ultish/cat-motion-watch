@@ -959,6 +959,85 @@ def check_watch_reconnects_and_keeps_the_same_detectors() -> None:
     print("  absence clock counts through the outage instead of restarting")
 
 
+def check_a_sweep_pulls_from_the_one_live_stream_and_motion_skips_those_frames() -> None:
+    """The whole asyncio seam, without a camera.
+
+    A sweep calls anext() on the same generator the outer `async for` is already
+    driving. If that were reentrant or opened a second connection this would be
+    the check that caught it.
+    """
+    served = 0
+    seen_by_motion: list[int] = []
+    moves: list[str] = []
+    resets = 0
+
+    class CountingTrack:
+        async def recv(self) -> SimpleNamespace:
+            nonlocal served
+            served += 1
+            if served > 400:
+                raise whep.MediaStreamError("Connection closed")
+            return SimpleNamespace(to_ndarray=lambda format, n=served: n)
+
+    class RecordingDetector:
+        def process(self, frame: int) -> None:
+            seen_by_motion.append(frame)
+            return None
+
+        def reset(self) -> None:
+            nonlocal resets
+            resets += 1
+
+    class RecordingPtz:
+        def goto(self, position: str) -> None:
+            moves.append(position)
+
+    stream = WhepStream("https://example.invalid/whep")
+    stream._track = CountingTrack()
+
+    async def drive() -> None:
+        sweeper = OccupancySweeper(
+            ptz=RecordingPtz(),
+            baselines=BaselineSet(grays={p: None for p in ptz.SWEEP_ORDER}),
+            min_area_fraction=0.005,
+            settle_seconds=0.0,
+        )
+        sweeper.check_frame = lambda position, frame: PositionCheck(
+            position, frame, 0.0, False
+        )
+        detector = RecordingDetector()
+        cfg = config_with(None)
+        # Zero interval sweeps on every pass, so the alternation between loop
+        # frames and swept frames is visible instead of having to be waited for.
+        object.__setattr__(cfg, "presence_sweep_interval_seconds", 0.0)
+
+        with mock.patch.object(WhepStream, "connect", lambda self: asyncio.sleep(0)), \
+             mock.patch.object(WhepStream, "close", lambda self: asyncio.sleep(0)), \
+             mock.patch.object(watch_module, "WhepStream", lambda url: stream):
+            await watch_module.stream_session(
+                cfg, detector, PresenceDetector(900.0), sweeper, []
+            )
+
+    async def run() -> None:
+        try:
+            await asyncio.wait_for(drive(), timeout=20)
+        except (StopAsyncIteration, RuntimeError):
+            pass
+
+    asyncio.run(run())
+
+    swept = [f for f in range(1, served + 1) if f not in seen_by_motion]
+    assert moves[:7] == [*ptz.SWEEP_ORDER, "home"], moves[:7]
+    assert resets >= 1, "the motion reference was never reset after a sweep"
+    assert swept, "the sweep consumed no frames of its own"
+    assert not set(swept) & set(seen_by_motion), "a swept frame reached motion detection"
+    assert served == len(seen_by_motion) + len(swept), (served, len(seen_by_motion))
+
+    print(f"  one stream served {served} frames: {len(seen_by_motion)} to motion,"
+          f" {len(swept)} consumed by sweeps")
+    print(f"  sweep visited {moves[:7]}, motion reference reset {resets}x")
+
+
 def check_relative_location_resolves() -> None:
     endpoint = "https://spr.pawshotel.au/sd24/whep"
     resolved = urljoin(endpoint, "/sd24/whep/8f3a9c21-d7e6-4b05-9a11-000000000000")
@@ -1039,6 +1118,7 @@ CHECKS = [
     check_goto_refuses_a_position_off_the_calibrated_table,
     check_frames_ends_cleanly_when_the_track_drops,
     check_watch_reconnects_and_keeps_the_same_detectors,
+    check_a_sweep_pulls_from_the_one_live_stream_and_motion_skips_those_frames,
     check_relative_location_resolves,
     check_close_is_idempotent_and_survives_a_failing_delete,
     check_ctrl_c_deletes_the_session,
