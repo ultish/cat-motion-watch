@@ -5,12 +5,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-# Both detectors ask the same question of two grayscale frames: how big is the
-# largest region that changed. Motion asks it of a running average of the recent
-# past; occupancy asks it of a stored photo of the empty enclosure. The blur
-# radius, the 25-level cut and the dilation were calibrated against this camera
-# for motion, so occupancy inherits that calibration rather than growing a
-# second set of magic numbers.
+# Every detector here reduces two grayscale frames to one changed-pixel mask.
+# The blur radius, the 25-level cut and the dilation were calibrated against this
+# camera for motion, so the view checks inherit that calibration rather than
+# growing a second set of magic numbers.
 BLUR_KERNEL = (21, 21)
 DIFF_THRESHOLD = 25
 DILATE_ITERATIONS = 2
@@ -62,12 +60,22 @@ def mask_overlay(gray: np.ndarray) -> np.ndarray:
     return masked
 
 
-def largest_change(gray: np.ndarray, reference: np.ndarray) -> Change | None:
+def changed_mask(gray: np.ndarray, reference: np.ndarray) -> np.ndarray:
     delta = cv2.absdiff(gray, reference)
     thresholded = cv2.threshold(delta, DIFF_THRESHOLD, 255, cv2.THRESH_BINARY)[1]
-    thresholded = cv2.dilate(thresholded, None, iterations=DILATE_ITERATIONS)
+    return cv2.dilate(thresholded, None, iterations=DILATE_ITERATIONS)
+
+
+def largest_change(gray: np.ndarray, reference: np.ndarray) -> Change | None:
+    """The biggest single connected difference, for localised change.
+
+    One object arriving, leaving or moving is one blob, so this is the right
+    question to ask about a cat and it is what MOTION_AREA_FRACTION was
+    calibrated against. It is the wrong question to ask about the camera itself
+    moving; see `changed_fraction`.
+    """
     contours, _ = cv2.findContours(
-        thresholded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        changed_mask(gray, reference), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
     if not contours:
         return None
@@ -85,3 +93,19 @@ def largest_change(gray: np.ndarray, reference: np.ndarray) -> Change | None:
         solidity=area / hull_area if hull_area > 0 else 0.0,
         bbox=(int(x), int(y), int(w), int(h)),
     )
+
+
+def changed_fraction(gray: np.ndarray, reference: np.ndarray) -> float:
+    """How much of the frame changed in total, however scattered it is.
+
+    When the camera itself moves, the whole scene lands somewhere new and the
+    difference covers most of the frame. It does not arrive as one blob, though:
+    the enclosure's shelves and mullions cut it into many contours, and which of
+    them happens to be biggest depends on what the new view is pointed at. That
+    makes `largest_change` an unstable measure of a reposition, and this a stable
+    one. Measured 2026-08-21 on this camera, over six real one-tap repositions,
+    `largest_change` spans 13.7% to 71.9% while this spans 38.6% to 67.2%; the
+    13.7% case was a real reposition that any threshold above it would miss.
+    """
+    mask = changed_mask(gray, reference)
+    return float(np.count_nonzero(mask)) / mask.size

@@ -30,7 +30,7 @@ import ptz
 import watch as watch_module
 import whep
 from config import Config
-from framediff import largest_change, mask_overlay, prepare
+from framediff import changed_fraction, largest_change, mask_overlay, prepare
 from motion import MotionDetector, MotionEvent
 from occupancy import (
     BaselineSet,
@@ -783,6 +783,48 @@ def check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one() -> None:
     print("  area alone ranks the comb first; solidity ranks the patch first")
 
 
+def check_total_changed_area_survives_a_fragmented_difference() -> None:
+    """Why a reposition is measured in total area and not in one blob.
+
+    The enclosure is full of shelves, mullions and mesh, so when the camera
+    moves, the difference does not arrive as one shape: it is cut into many
+    contours and the largest is only a slice of it. `largest_change` therefore
+    under-reports a reposition by an amount that depends on what the new view
+    happens to contain, which is exactly the instability measured on the real
+    frames (13.7% to 71.9% for repositions that `changed_fraction` puts at
+    38.6% to 67.2%). The bars below reproduce the fragmentation, not the real
+    magnitudes; those are in the README.
+    """
+    base = textured_frame()
+    reference = mask_overlay(prepare(base))
+
+    striped = base.copy()
+    for x in range(0, FRAME_WIDTH, 120):
+        striped[:, x:x + 60] = 20
+
+    gray = mask_overlay(prepare(striped))
+    change = largest_change(gray, reference)
+    assert change is not None
+    total = changed_fraction(gray, reference)
+
+    assert total > change.area_fraction * 3, (total, change.area_fraction)
+    assert total > 0.3, total
+
+    blob = base.copy()
+    blob[300:450, 500:700] = 20
+    blob_gray = mask_overlay(prepare(blob))
+    blob_change = largest_change(blob_gray, reference)
+    assert blob_change is not None
+    blob_total = changed_fraction(blob_gray, reference)
+    assert abs(blob_total - blob_change.area_fraction) < 0.01, (
+        blob_total, blob_change.area_fraction,
+    )
+
+    print(f"  fragmented: largest={change.area_fraction:.2%} total={total:.2%}")
+    print(f"  one blob:   largest={blob_change.area_fraction:.2%} total={blob_total:.2%}")
+    print("  the two agree on a blob and diverge on a scattered change")
+
+
 def _sweeper_over(
     baseline: np.ndarray,
     min_area_fraction: float = 0.005,
@@ -1204,6 +1246,7 @@ CHECKS = [
     check_ptz_login_then_move,
     check_ptz_rejects_bad_direction_and_failed_login,
     check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one,
+    check_total_changed_area_survives_a_fragmented_difference,
     check_occupancy_tells_a_matching_frame_from_a_changed_one,
     check_occupancy_needs_area_and_solidity_together,
     check_occupancy_ignores_the_burnt_in_timestamp,
