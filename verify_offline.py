@@ -27,6 +27,7 @@ import config
 import notify
 import presence
 import ptz
+import viewmatch
 import watch as watch_module
 import whep
 from config import Config
@@ -50,6 +51,7 @@ from notify import (
     TerminalNotifier,
 )
 from presence import PresenceDetector, PresenceEvent
+from viewmatch import ViewWatcher
 from watch import build_notifiers, dispatch
 from whep import WhepStream
 
@@ -783,46 +785,224 @@ def check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one() -> None:
     print("  area alone ranks the comb first; solidity ranks the patch first")
 
 
+def enclosure_frame() -> np.ndarray:
+    """A scene with structure at the scale the real enclosure has it.
+
+    `textured_frame` is blurred noise, which is the right model for a noise floor
+    and the wrong one for a camera move: shift blurred noise and it still matches
+    itself almost exactly, so a reposition through it measures zero. What makes a
+    real reposition visible is large-scale structure, and what fragments it into
+    many contours is the enclosure's vertical mullions. Both are here.
+    """
+    rng = np.random.default_rng(20260821)
+    frame = rng.integers(70, 110, (FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
+    for x, value in ((0, 210), (300, 120), (720, 90), (1010, 45)):
+        frame[:, x : x + 290] = value
+    for y, value in ((150, 200), (430, 60), (640, 175)):
+        frame[y : y + 70, :] = value
+    for x in range(60, FRAME_WIDTH, 165):
+        frame[:, x : x + 26] = 25
+    return cv2.GaussianBlur(frame, (9, 9), 0)
+
+
 def check_total_changed_area_survives_a_fragmented_difference() -> None:
     """Why a reposition is measured in total area and not in one blob.
 
-    The enclosure is full of shelves, mullions and mesh, so when the camera
-    moves, the difference does not arrive as one shape: it is cut into many
-    contours and the largest is only a slice of it. `largest_change` therefore
-    under-reports a reposition by an amount that depends on what the new view
-    happens to contain, which is exactly the instability measured on the real
-    frames (13.7% to 71.9% for repositions that `changed_fraction` puts at
-    38.6% to 67.2%). The bars below reproduce the fragmentation, not the real
-    magnitudes; those are in the README.
+    When the camera moves, the difference does not arrive as one shape: the
+    mullions cut it into many contours and the largest is only a slice. How big
+    a slice depends on what the new view happens to contain, so `largest_change`
+    under-reports a reposition by an unpredictable amount. Measured on the real
+    frames, six one-tap repositions span 13.7% to 71.9% by largest blob and
+    38.6% to 67.2% by total area.
+
+    The 1200px case below is the offline version of that 13.7% frame, and it is
+    worse: the largest blob lands at about 5%, inside the range a real cat
+    occupies, so no threshold on that number can separate the two populations.
     """
-    base = textured_frame()
-    reference = mask_overlay(prepare(base))
+    reference = mask_overlay(prepare(enclosure_frame()))
+    rows = []
+    for pixels in (300, 600, 900, 1200):
+        gray = mask_overlay(prepare(np.roll(enclosure_frame(), pixels, axis=1)))
+        change = largest_change(gray, reference)
+        assert change is not None
+        rows.append((pixels, change.area_fraction, changed_fraction(gray, reference)))
 
-    striped = base.copy()
-    for x in range(0, FRAME_WIDTH, 120):
-        striped[:, x:x + 60] = 20
+    worst_largest = min(row[1] for row in rows)
+    worst_total = min(row[2] for row in rows)
+    assert worst_largest < 0.08, (
+        "the model no longer reproduces a reposition hiding inside the cat range",
+        worst_largest,
+    )
+    assert worst_total > 0.40, worst_total
 
-    gray = mask_overlay(prepare(striped))
-    change = largest_change(gray, reference)
-    assert change is not None
-    total = changed_fraction(gray, reference)
-
-    assert total > change.area_fraction * 3, (total, change.area_fraction)
-    assert total > 0.3, total
-
-    blob = base.copy()
-    blob[300:450, 500:700] = 20
+    blob = enclosure_frame()
+    blob[300:520, 500:660] = 20
     blob_gray = mask_overlay(prepare(blob))
     blob_change = largest_change(blob_gray, reference)
     assert blob_change is not None
     blob_total = changed_fraction(blob_gray, reference)
-    assert abs(blob_total - blob_change.area_fraction) < 0.01, (
-        blob_total, blob_change.area_fraction,
+    assert blob_total < 0.08, blob_total
+
+    for pixels, largest, total in rows:
+        print(f"  reposition {pixels:5}px  largest={largest:6.2%}  total={total:6.2%}")
+    print(f"  cat-sized blob      largest={blob_change.area_fraction:6.2%} "
+          f" total={blob_total:6.2%}")
+    print(f"  largest blob overlaps the cat at {worst_largest:.2%}; "
+          f"total area never drops below {worst_total:.2%}")
+
+
+def _watcher(tmp: Path, clock: FakeClock) -> ViewWatcher:
+    return ViewWatcher(
+        baseline_path=tmp / "baseline.jpg",
+        reposition_fraction=0.25,
+        reposition_hold_seconds=2.0,
+        settle_seconds=60.0,
+        differs_area_fraction=0.02,
+        differs_hold_seconds=120.0,
+        clock=clock,
     )
 
-    print(f"  fragmented: largest={change.area_fraction:.2%} total={total:.2%}")
-    print(f"  one blob:   largest={blob_change.area_fraction:.2%} total={blob_total:.2%}")
-    print("  the two agree on a blob and diverge on a scattered change")
+
+def _repositioned(scene: np.ndarray, pixels: int = 300) -> np.ndarray:
+    """A whole-scene displacement, which is what a PTZ tap looks like."""
+    return np.roll(scene, pixels, axis=1)
+
+
+
+def _cat_sized(scene: np.ndarray) -> np.ndarray:
+    """One blob of about 3% of frame, inside the 0.5 to 8% measured on the real cat."""
+    changed = scene.copy()
+    changed[300:520, 500:660] = 20
+    return changed
+
+
+def check_first_run_adopts_what_is_in_frame_and_persists_it() -> None:
+    scene = enclosure_frame()
+    clock = FakeClock()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "baseline.jpg"
+        watcher = _watcher(Path(tmp), clock)
+        assert not watcher.has_baseline
+
+        first = watcher.process(scene)
+        assert first is not None and first.kind == "view_rebaselined", first
+        assert path.is_file(), "the new baseline was not written to disk"
+        assert not list(Path(tmp).glob(".*")), "the atomic write left its temp file"
+
+        clock.advance(1.0)
+        assert watcher.process(scene) is None, "it rebaselined twice on the same view"
+
+        reborn = _watcher(Path(tmp), FakeClock())
+        assert reborn.has_baseline, "the persisted baseline did not load"
+        assert reborn.process(scene) is None, (
+            "a restart rebaselined instead of reusing the file it just loaded"
+        )
+        assert reborn.state is viewmatch.ViewState.MATCHES
+
+    print(f"  first frame -> {first.kind}, {path.name} written atomically")
+    print("  a fresh ViewWatcher over the same file matches without rebaselining")
+
+
+def check_a_cat_sized_change_is_never_read_as_the_camera_moving() -> None:
+    scene = enclosure_frame()
+    clock = FakeClock()
+    with tempfile.TemporaryDirectory() as tmp:
+        watcher = _watcher(Path(tmp), clock)
+        watcher.process(scene)
+
+        moved = _cat_sized(scene)
+        area = changed_fraction(mask_overlay(prepare(moved)), mask_overlay(prepare(scene)))
+        events = []
+        for _ in range(200):
+            clock.advance(1.0)
+            event = watcher.process(moved)
+            if event is not None:
+                events.append(event)
+
+        assert watcher.state is viewmatch.ViewState.DIFFERS, watcher.state
+        assert [e.kind for e in events] == ["view_differs"], [e.kind for e in events]
+        assert events[0].held_seconds >= 120.0, events[0].held_seconds
+
+        clock.advance(1.0)
+        back = None
+        for _ in range(200):
+            clock.advance(1.0)
+            back = watcher.process(scene) or back
+        assert back is not None and back.kind == "view_matches", back
+
+    assert area < 0.25, f"the cat model is reposition-sized, so it proves nothing: {area}"
+    print(f"  a {area:.2%} change never entered REPOSITIONING over 200 frames")
+    print(f"  it fired {events[0].kind} once, then {back.kind} once, not per frame")
+
+
+def check_a_reposition_waits_out_the_settle_timer_then_rebaselines() -> None:
+    scene = enclosure_frame()
+    clock = FakeClock()
+    with tempfile.TemporaryDirectory() as tmp:
+        watcher = _watcher(Path(tmp), clock)
+        watcher.process(scene)
+
+        moved = _repositioned(scene)
+        assert watcher.process(moved) is None, "one frame was enough, the hold is not held"
+        clock.advance(2.5)
+        assert watcher.process(moved) is None
+        assert watcher.state is viewmatch.ViewState.REPOSITIONING, watcher.state
+
+        # Somebody is still nudging it: each new view restarts the quiet period.
+        for step in range(3):
+            clock.advance(40.0)
+            assert watcher.process(_repositioned(scene, 300 + 300 * (step + 1))) is None
+
+        moved_again = _repositioned(scene, 1200)
+        clock.advance(59.0)
+        assert watcher.process(moved_again) is None, "it settled before the timer elapsed"
+        clock.advance(2.0)
+        settled = watcher.process(moved_again)
+
+        assert settled is not None and settled.kind == "view_rebaselined", settled
+        assert watcher.state is viewmatch.ViewState.MATCHES
+        assert cv2.imread(str(Path(tmp) / "baseline.jpg")) is not None
+        clock.advance(1.0)
+        assert watcher.process(moved_again) is None, "the adopted view does not match itself"
+
+    print("  one big frame is ignored; 2s of it enters REPOSITIONING")
+    print("  3 further nudges each reset the 60s timer, 59s in it had not settled")
+    print(f"  61s quiet -> {settled.kind}, and the new view then matches")
+
+
+def check_view_event_satisfies_the_alert_protocol() -> None:
+    events = [
+        viewmatch.ViewEvent(
+            timestamp=datetime(2026, 8, 21, 14, 30, 5),
+            frame=synthetic_frame(RECT),
+            kind=kind,
+            area_fraction=0.031,
+            held_seconds=180.0,
+        )
+        for kind in ("view_rebaselined", "view_differs", "view_matches")
+    ]
+    alerts: list[Alert] = list(events)
+
+    with mock.patch.object(notify.requests, "put") as put:
+        for alert in alerts:
+            NtfyNotifier(FAKE_TOPIC).notify(alert)
+
+    headers = [call.kwargs["headers"] for call in put.call_args_list]
+    assert [h["Title"] for h in headers] == [
+        "Camera view reset", "View no longer matches", "View matches again",
+    ], headers
+    assert [h["Message"] for h in headers] == [a.describe() for a in alerts]
+    assert headers[0]["Message"] == (
+        "camera view reset, new baseline captured after 3m 00s settling"
+    ), headers[0]
+    assert "cat" not in " ".join(h["Message"] for h in headers).lower(), (
+        "the wording claims presence detection, which this is not", headers,
+    )
+    for call in put.call_args_list:
+        assert call.kwargs["data"].startswith(JPEG_MAGIC)
+
+    for header in headers:
+        print(f"  {header['Title']}: {header['Message']}")
 
 
 def _sweeper_over(
@@ -1247,6 +1427,10 @@ CHECKS = [
     check_ptz_rejects_bad_direction_and_failed_login,
     check_solidity_ranks_a_filled_blob_over_a_bigger_sparse_one,
     check_total_changed_area_survives_a_fragmented_difference,
+    check_first_run_adopts_what_is_in_frame_and_persists_it,
+    check_a_cat_sized_change_is_never_read_as_the_camera_moving,
+    check_a_reposition_waits_out_the_settle_timer_then_rebaselines,
+    check_view_event_satisfies_the_alert_protocol,
     check_occupancy_tells_a_matching_frame_from_a_changed_one,
     check_occupancy_needs_area_and_solidity_together,
     check_occupancy_ignores_the_burnt_in_timestamp,
