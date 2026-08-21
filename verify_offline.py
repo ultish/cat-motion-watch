@@ -26,6 +26,7 @@ import numpy as np
 import config
 import notify
 import presence
+import ptz
 import watch as watch_module
 import whep
 from config import Config
@@ -640,6 +641,78 @@ def check_ptz_rejects_bad_direction_and_failed_login() -> None:
     print("  unknown direction raises locally; failed login raises PtzError")
 
 
+def _recording_client() -> tuple[PtzClient, list[str]]:
+    """A client whose move() records the direction instead of sending it."""
+    issued: list[str] = []
+    client = PtzClient(
+        origin="https://sprlive.example.invalid",
+        cam_id="sd24",
+        username="ptz-user",
+        password="ptz-pass",
+        session=mock.Mock(),
+    )
+    client.move = lambda direction: issued.append(direction)  # type: ignore[method-assign]
+    return client, issued
+
+
+def check_goto_issues_the_exact_inverse_tap_sequence() -> None:
+    journeys = [
+        ("home", "up1", ["up"]),
+        ("home", "down2", ["down", "down"]),
+        ("down2", "home", ["up", "up"]),
+        ("up1", "down2", ["down", "down", "down"]),
+        ("left1", "right1", ["right", "right"]),
+        ("left1", "down2", ["right", "down", "down"]),
+        ("right1", "up1", ["left", "up"]),
+        ("down2", "left1", ["left", "up", "up"]),
+        ("home", "home", []),
+    ]
+
+    for start, target, expected in journeys:
+        client, issued = _recording_client()
+        client.goto(start)
+        issued.clear()
+        client.goto(target)
+
+        assert issued == expected, f"{start}->{target}: {issued} != {expected}"
+        assert client.offset == ptz.POSITIONS[target], (client.offset, target)
+        print(f"  {start:>6} -> {target:<6} {issued}")
+
+    # Two full sweeps back to back must land on exactly the home offset, or the
+    # tracked position has drifted and every later sweep points somewhere else.
+    client, issued = _recording_client()
+    for _ in range(2):
+        for position in ptz.SWEEP_ORDER:
+            client.goto(position)
+        client.goto("home")
+    assert client.offset == (0, 0), client.offset
+    assert len(issued) == 20, len(issued)
+    print(f"  two full sweeps: {len(issued)} taps, ending at offset {client.offset}")
+
+
+def check_goto_refuses_a_position_off_the_calibrated_table() -> None:
+    client, issued = _recording_client()
+    for unsafe in ("down3", "up2", "left2", "diagonal", ""):
+        try:
+            client.goto(unsafe)
+        except ValueError as error:
+            assert "position" in str(error), error
+        else:
+            raise AssertionError(f"accepted {unsafe!r}, which is not calibrated")
+
+    assert issued == [], f"an unknown position still moved the camera: {issued}"
+    assert client.offset == (0, 0), client.offset
+
+    # Every route between two safe positions must stay inside the calibrated box,
+    # or a mid-route tap could hit a stop and silently desync the counter.
+    pans = [pan for pan, _ in ptz.POSITIONS.values()]
+    tilts = [tilt for _, tilt in ptz.POSITIONS.values()]
+    assert (min(pans), max(pans)) == (-1, 1), pans
+    assert (min(tilts), max(tilts)) == (-2, 1), tilts
+    print(f"  rejected 5 uncalibrated names without moving; pan {min(pans)}..{max(pans)},"
+          f" tilt {min(tilts)}..{max(tilts)}")
+
+
 def check_frames_ends_cleanly_when_the_track_drops() -> None:
     class DroppingTrack:
         def __init__(self, good: int) -> None:
@@ -762,6 +835,8 @@ CHECKS = [
     check_dispatch_survives_a_failing_notifier,
     check_ptz_login_then_move,
     check_ptz_rejects_bad_direction_and_failed_login,
+    check_goto_issues_the_exact_inverse_tap_sequence,
+    check_goto_refuses_a_position_off_the_calibrated_table,
     check_frames_ends_cleanly_when_the_track_drops,
     check_watch_reconnects_and_keeps_the_same_detectors,
     check_relative_location_resolves,
