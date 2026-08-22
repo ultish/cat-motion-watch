@@ -336,6 +336,9 @@ has it. If you add a check about the camera moving, use that one.
 ingest, auth, the history page, retention, and that the view alert kinds
 round-trip. No Cloudflare login required.
 
+`python capture_debug.py` refreshes `debug/sdXX.jpg` for every MediaMTX path
+`sd01`–`sd32` (WHEP, first decoded frame). `debug/` is gitignored.
+
 Neither harness moves the camera, and neither needs it to be pointed anywhere in
 particular.
 
