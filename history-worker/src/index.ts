@@ -50,6 +50,107 @@ function eventKey(when: Date): string {
 const EVENT_KEY_PATTERN =
 	/^events\/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z-[0-9a-f]{8}\.jpg$/;
 
+/** The ISO timestamp is a fixed-width prefix of the key body, right after
+ * `events/`, so no parsing is needed to pull it back out. */
+function keyTimestamp(key: string): string {
+	return key.slice(EVENT_PREFIX.length, EVENT_PREFIX.length + 24);
+}
+
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+/** `?since=` / `?until=` only ever come from links this page generated
+ * itself (see buildHref), so exact shape is all that is checked. */
+function parseRangeParam(value: string | null): string | null {
+	return value !== null && ISO_TIMESTAMP.test(value) ? value : null;
+}
+
+function buildHref(pathname: string, params: Record<string, string | null | undefined>): string {
+	const search = new URLSearchParams();
+	for (const [key, value] of Object.entries(params)) {
+		if (value !== null && value !== undefined) search.set(key, value);
+	}
+	const qs = search.toString();
+	return qs.length === 0 ? pathname : `${pathname}?${qs}`;
+}
+
+interface Bucket {
+	startMs: number;
+	endMs: number;
+	count: number;
+}
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+const BUCKET_WIDTHS_MS = [HOUR_MS, 3 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS, DAY_MS, 3 * DAY_MS, 7 * DAY_MS, 30 * DAY_MS];
+const TARGET_BUCKETS = 36;
+
+/** This is a single-owner app for a Melbourne household, so every displayed
+ * time is fixed to Melbourne rather than guessing the visitor's timezone. */
+const MELBOURNE_TZ = 'Australia/Melbourne';
+
+function melbourne(ms: number, options: Intl.DateTimeFormatOptions): string {
+	return new Intl.DateTimeFormat('en-AU', { timeZone: MELBOURNE_TZ, ...options }).format(new Date(ms));
+}
+
+/** Melbourne's UTC offset (AEST +10 / AEDT +11), read live so it tracks the
+ * DST transition instead of being hardcoded to one or the other. */
+function melbourneOffsetMs(ms: number): number {
+	const parts = new Intl.DateTimeFormat('en-US', { timeZone: MELBOURNE_TZ, timeZoneName: 'shortOffset' }).formatToParts(
+		new Date(ms),
+	);
+	const match = /GMT([+-]\d+)/.exec(parts.find((p) => p.type === 'timeZoneName')?.value ?? 'GMT+10');
+	return (match ? Number(match[1]) : 10) * HOUR_MS;
+}
+
+function floorToMelbourneMidnight(ms: number): number {
+	const offset = melbourneOffsetMs(ms);
+	return Math.floor((ms + offset) / DAY_MS) * DAY_MS - offset;
+}
+
+/**
+ * Buckets the full (unfiltered) history for the activity chart. Picks the
+ * narrowest width off BUCKET_WIDTHS_MS that keeps the bar count under
+ * TARGET_BUCKETS, so a short history reads hourly and a long one degrades
+ * to daily or weekly automatically.
+ *
+ * Sub-day widths are whole hours, and Melbourne's UTC offset is always a
+ * whole number of hours, so a UTC-epoch-aligned boundary already lands on a
+ * Melbourne clock boundary too. Day-and-up widths instead align to Melbourne
+ * local midnight, so a day's bar actually covers one Melbourne calendar day.
+ */
+function buildBuckets(keysOldestFirst: string[]): Bucket[] {
+	const oldest = keysOldestFirst[0];
+	const newest = keysOldestFirst[keysOldestFirst.length - 1];
+	if (oldest === undefined || newest === undefined) return [];
+	const firstMs = Date.parse(keyTimestamp(oldest));
+	const lastMs = Date.parse(keyTimestamp(newest));
+	if (Number.isNaN(firstMs) || Number.isNaN(lastMs)) return [];
+
+	const span = Math.max(lastMs - firstMs, 1);
+	let width = BUCKET_WIDTHS_MS[BUCKET_WIDTHS_MS.length - 1] ?? 30 * DAY_MS;
+	for (const candidate of BUCKET_WIDTHS_MS) {
+		if (Math.ceil(span / candidate) <= TARGET_BUCKETS) {
+			width = candidate;
+			break;
+		}
+	}
+
+	const alignedFloor = (ms: number) => (width >= DAY_MS ? floorToMelbourneMidnight(ms) : Math.floor(ms / width) * width);
+	const startMs = alignedFloor(firstMs);
+	const endMs = alignedFloor(lastMs) + width;
+	const buckets: Bucket[] = [];
+	for (let t = startMs; t < endMs; t += width) buckets.push({ startMs: t, endMs: t + width, count: 0 });
+
+	for (const key of keysOldestFirst) {
+		const ms = Date.parse(keyTimestamp(key));
+		if (Number.isNaN(ms)) continue;
+		const idx = Math.floor((ms - startMs) / width);
+		const bucket = buckets[idx];
+		if (bucket !== undefined) bucket.count += 1;
+	}
+	return buckets;
+}
+
 const PAGE_SIZE = 24;
 const DEFAULT_MAX_EVENTS = 2000;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -154,7 +255,19 @@ async function listEventKeys(bucket: R2Bucket): Promise<string[]> {
 }
 
 async function history(url: URL, env: Env): Promise<Response> {
-	const newestFirst = (await listEventKeys(env.ALERTS_BUCKET)).reverse();
+	const keysOldestFirst = await listEventKeys(env.ALERTS_BUCKET);
+	const newestFirstAll = [...keysOldestFirst].reverse();
+
+	const since = parseRangeParam(url.searchParams.get('since'));
+	const until = parseRangeParam(url.searchParams.get('until'));
+	// Lexicographic compare is correct here: both the key's embedded stamp and
+	// since/until are always this page's own fixed-width ISO strings.
+	const newestFirst = newestFirstAll.filter((key) => {
+		const ts = keyTimestamp(key);
+		if (since !== null && ts < since) return false;
+		if (until !== null && ts >= until) return false;
+		return true;
+	});
 
 	const before = url.searchParams.get('before');
 	const cursor = before !== null && EVENT_KEY_PATTERN.test(before) ? before : null;
@@ -177,19 +290,28 @@ async function history(url: URL, env: Env): Promise<Response> {
 		});
 	}
 
+	const rangeParams = { since, until };
 	const last = pageKeys[pageKeys.length - 1];
 	const olderHref =
 		last !== undefined && start + PAGE_SIZE < newestFirst.length
-			? `${url.pathname}?before=${encodeURIComponent(last)}`
+			? buildHref(url.pathname, { ...rangeParams, before: last })
 			: null;
+	const newestHref = cursor !== null ? buildHref(url.pathname, rangeParams) : null;
+	const clearHref = since !== null || until !== null ? buildHref(url.pathname, {}) : null;
 
 	return new Response(
 		renderHistory({
 			events,
-			total: newestFirst.length,
+			totalAll: keysOldestFirst.length,
+			totalFiltered: newestFirst.length,
 			basePath: url.pathname,
 			olderHref,
+			newestHref,
+			clearHref,
 			isFirstPage: cursor === null,
+			buckets: buildBuckets(keysOldestFirst),
+			since,
+			until,
 		}),
 		{
 			headers: {
@@ -318,17 +440,33 @@ nav a { color: var(--fg); text-decoration: none; border: 1px solid var(--line);
 nav a:hover { border-color: var(--muted); }
 .live { color: var(--returned); font-size: .7rem; letter-spacing: .06em;
   text-transform: uppercase; font-weight: 600; }
+.chart-wrap { margin-bottom: 1.5rem; }
+.chart { width: 100%; height: 90px; display: block; overflow: visible; }
+.chart .bar rect { fill: var(--motion); opacity: .75; transition: opacity .1s; cursor: pointer; }
+.chart .bar:hover rect { opacity: 1; }
+.chart .bar-active rect { fill: var(--differs); opacity: 1; }
+.chart rect.bar-empty { fill: var(--line); }
+.chart-axis { position: relative; height: 1.1rem; margin-top: .3rem; font-size: .72rem;
+  color: var(--muted); font-variant-numeric: tabular-nums; }
+.chart-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.filter-note { color: var(--muted); font-size: .85rem; margin: -.5rem 0 1.25rem;
+  display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
+.filter-note a { color: var(--fg); }
 `;
 
-// Renders the stored UTC instant in the reader's own timezone. The server text
-// is a correct fallback, so the page still reads fine with scripting off.
+// Re-renders the stored UTC instant as Melbourne time (this is a single-owner
+// household app, not a public one, so a fixed zone beats guessing the
+// visitor's). The server text is already Melbourne time too, so this is a
+// no-op in practice — it just keeps the page correct if that ever drifts.
 const LOCALIZE_TIMES = `
 function localizeTimes() {
   for (const el of document.querySelectorAll("time[datetime]")) {
     const d = new Date(el.dateTime);
-    if (!isNaN(d)) el.textContent = d.toLocaleString(undefined, {
+    if (!isNaN(d)) el.textContent = d.toLocaleString("en-AU", {
+      timeZone: "Australia/Melbourne",
       month: "short", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit"
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+      hour12: false
     });
   }
 }
@@ -342,9 +480,11 @@ const LIVE_PAGE = `
 function localizeTimes() {
   for (const el of document.querySelectorAll("time[datetime]")) {
     const d = new Date(el.dateTime);
-    if (!isNaN(d)) el.textContent = d.toLocaleString(undefined, {
+    if (!isNaN(d)) el.textContent = d.toLocaleString("en-AU", {
+      timeZone: "Australia/Melbourne",
       month: "short", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit"
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+      hour12: false
     });
   }
 }
@@ -360,7 +500,7 @@ function markLive() {
 async function poll() {
   if (document.hidden) return;
   try {
-    const res = await fetch(location.pathname, { cache: "no-store" });
+    const res = await fetch(location.pathname + location.search, { cache: "no-store" });
     if (!res.ok) return;
     const doc = new DOMParser().parseFromString(await res.text(), "text/html");
     const next = doc.querySelector("main");
@@ -385,12 +525,91 @@ document.addEventListener("visibilitychange", function () {
 })();
 `;
 
+const TIME_FMT: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hour12: false };
+const DAY_FMT: Intl.DateTimeFormatOptions = { day: '2-digit', month: 'short' };
+const CARD_TIME_FMT: Intl.DateTimeFormatOptions = {
+	month: 'short',
+	day: '2-digit',
+	hour: '2-digit',
+	minute: '2-digit',
+	second: '2-digit',
+	hour12: false,
+};
+
+function formatLabel(ms: number, widthMs: number): string {
+	return widthMs < DAY_MS ? melbourne(ms, TIME_FMT) : melbourne(ms, DAY_FMT);
+}
+
+function formatRange(startMs: number, endMs: number, widthMs: number): string {
+	if (widthMs < DAY_MS) {
+		return `${melbourne(startMs, DAY_FMT)} ${melbourne(startMs, TIME_FMT)}–${melbourne(endMs, TIME_FMT)}`;
+	}
+	return `${melbourne(startMs, DAY_FMT)} – ${melbourne(endMs, DAY_FMT)}`;
+}
+
+function formatFilterRange(since: string | null, until: string | null): string {
+	if (since === null || until === null) return 'all time';
+	const sinceMs = Date.parse(since);
+	const untilMs = Date.parse(until);
+	const sameDay = melbourne(sinceMs, DAY_FMT) === melbourne(untilMs, DAY_FMT);
+	return sameDay
+		? `${melbourne(sinceMs, DAY_FMT)} ${melbourne(sinceMs, TIME_FMT)}–${melbourne(untilMs, TIME_FMT)}`
+		: `${melbourne(sinceMs, DAY_FMT)} ${melbourne(sinceMs, TIME_FMT)} – ${melbourne(untilMs, DAY_FMT)} ${melbourne(untilMs, TIME_FMT)}`;
+}
+
+/**
+ * The activity chart: one bar per bucket over the whole (unfiltered) history,
+ * each an SVG <a> to that bucket's since/until range so clicking filters the
+ * grid below with no script required. Empty buckets are a plain unlinked
+ * sliver. The currently active range, if any, is highlighted.
+ */
+function renderChart(buckets: Bucket[], basePath: string, since: string | null, until: string | null): string {
+	const first = buckets[0];
+	if (first === undefined) return '';
+	const max = Math.max(...buckets.map((b) => b.count), 1);
+	const widthMs = first.endMs - first.startMs;
+	const labelEvery = Math.max(Math.ceil(buckets.length / 6), 1);
+
+	const bars = buckets
+		.map((b, i) => {
+			const x = (i + 0.1).toFixed(2);
+			if (b.count === 0) return `<rect class="bar-empty" x="${x}" y="99" width="0.8" height="1"></rect>`;
+
+			const h = Math.max((b.count / max) * 100, 4).toFixed(2);
+			const y = (100 - Number(h)).toFixed(2);
+			const sinceIso = new Date(b.startMs).toISOString();
+			const untilIso = new Date(b.endMs).toISOString();
+			const isActive = since === sinceIso && until === untilIso;
+			const href = buildHref(basePath, { since: sinceIso, until: untilIso });
+			const title = `${formatRange(b.startMs, b.endMs, widthMs)} — ${b.count} event${b.count === 1 ? '' : 's'}`;
+			return `<a href="${escapeHtml(href)}" class="bar${isActive ? ' bar-active' : ''}"><title>${escapeHtml(title)}</title><rect x="${x}" y="${y}" width="0.8" height="${h}" rx="0.12"></rect></a>`;
+		})
+		.join('\n');
+
+	const labels = buckets
+		.map((b, i) => (i % labelEvery === 0 ? `<span style="left:${(((i + 0.5) / buckets.length) * 100).toFixed(2)}%">${escapeHtml(formatLabel(b.startMs, widthMs))}</span>` : ''))
+		.join('');
+
+	return `<div class="chart-wrap">
+<svg class="chart" viewBox="0 0 ${buckets.length} 100" preserveAspectRatio="none" role="img" aria-label="Alert activity over time">
+${bars}
+</svg>
+<div class="chart-axis">${labels}</div>
+</div>`;
+}
+
 function renderHistory(page: {
 	events: AlertEvent[];
-	total: number;
+	totalAll: number;
+	totalFiltered: number;
 	basePath: string;
 	olderHref: string | null;
+	newestHref: string | null;
+	clearHref: string | null;
 	isFirstPage: boolean;
+	buckets: Bucket[];
+	since: string | null;
+	until: string | null;
 }): string {
 	const cards = page.events
 		.map((event) => {
@@ -405,7 +624,7 @@ function renderHistory(page: {
 <a href="${escapeHtml(href)}"><img src="${escapeHtml(href)}" alt="${escapeHtml(event.kind.replace(/_/g, ' '))} alert" loading="lazy"></a>
 <div class="meta">
 <div class="head">
-<span class="when"><time datetime="${escapeHtml(event.timestamp)}" title="${escapeHtml(event.timestamp)}">${escapeHtml(event.timestamp.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC'))}</time></span>
+<span class="when"><time datetime="${escapeHtml(event.timestamp)}" title="${escapeHtml(event.timestamp)}">${escapeHtml(melbourne(Date.parse(event.timestamp), CARD_TIME_FMT))}</time></span>
 <span class="kind${kindClass}">${escapeHtml(label)}</span>
 </div>
 ${event.message === '' ? '' : `<div class="msg">${escapeHtml(event.message)}</div>`}
@@ -415,10 +634,16 @@ ${event.message === '' ? '' : `<div class="msg">${escapeHtml(event.message)}</di
 		.join('\n');
 
 	const links: string[] = [];
-	if (!page.isFirstPage) links.push(`<a href="${escapeHtml(page.basePath)}">&larr; Newest</a>`);
+	if (page.newestHref !== null) links.push(`<a href="${escapeHtml(page.newestHref)}">&larr; Newest</a>`);
 	if (page.olderHref !== null) links.push(`<a href="${escapeHtml(page.olderHref)}">Older &rarr;</a>`);
 
 	const newest = page.events[0]?.key ?? '';
+	const isFiltered = page.since !== null || page.until !== null;
+	const countText = isFiltered ? `${page.totalFiltered} of ${page.totalAll} stored` : `${page.totalAll} stored`;
+	const filterNote =
+		page.clearHref !== null
+			? `<div class="filter-note">Showing ${escapeHtml(formatFilterRange(page.since, page.until))} <a href="${escapeHtml(page.clearHref)}">Clear filter</a></div>`
+			: '';
 
 	return `<!doctype html>
 <html lang="en">
@@ -431,12 +656,18 @@ ${event.message === '' ? '' : `<div class="msg">${escapeHtml(event.message)}</di
 <style>${STYLES}</style>
 </head>
 <body>
-<main data-live="${page.isFirstPage ? '1' : '0'}" data-newest="${escapeHtml(newest)}" data-total="${page.total}">
+<main data-live="${page.isFirstPage ? '1' : '0'}" data-newest="${escapeHtml(newest)}" data-total="${page.totalFiltered}">
 <header>
 <h1>Cat cam alerts</h1>
-<span class="count">${page.total} stored</span>
+<span class="count">${countText}</span>
 </header>
-${page.events.length === 0 ? '<p class="empty">No alerts yet.</p>' : `<div class="grid">\n${cards}\n</div>`}
+${renderChart(page.buckets, page.basePath, page.since, page.until)}
+${filterNote}
+${
+		page.events.length === 0
+			? `<p class="empty">${isFiltered ? 'No alerts in this range.' : 'No alerts yet.'}</p>`
+			: `<div class="grid">\n${cards}\n</div>`
+	}
 ${links.length === 0 ? '' : `<nav>${links.join('')}</nav>`}
 </main>
 <script>${page.isFirstPage ? LIVE_PAGE : LOCALIZE_TIMES}</script>

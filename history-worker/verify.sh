@@ -209,6 +209,29 @@ check 'traversal out of events/' 404 "$(curl -s -o /dev/null -w '%{http_code}' "
 check 'key not matching the generated shape' 404 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/h/$VIEW_TOKEN/img/events/anything.jpg")"
 
 echo
+echo '=== 7b. activity chart and since/until filtering ==='
+# Reuses the 4 events already in R2: the section-2 motion alert on 2026-08-20
+# and the three section-4b view_* alerts on 2026-08-19.
+contains 'chart renders on the unfiltered page' 'class="chart"' "$WORK/views.html"
+
+FILTER_CODE=$(curl -s -o "$WORK/filtered.html" -w '%{http_code}' -G "$BASE/h/$VIEW_TOKEN" \
+	--data-urlencode 'since=2026-08-20T00:00:00.000Z' \
+	--data-urlencode 'until=2026-08-20T23:59:59.999Z')
+check 'filtered page status' 200 "$FILTER_CODE"
+contains 'filtered page keeps the in-range alert' '2026-08-20T09:15:03.421Z' "$WORK/filtered.html"
+check 'filtered page drops an out-of-range alert' absent \
+	"$(grep -qF '2026-08-19T01:00:00.000Z' "$WORK/filtered.html" && echo present || echo absent)"
+contains 'filtered page shows the narrowed count' '1 of 4 stored' "$WORK/filtered.html"
+contains 'filtered page offers a clear-filter link' 'Clear filter' "$WORK/filtered.html"
+
+CLEAR_HREF=$(grep -oE 'href="/h/[^"]*">Clear filter' "$WORK/filtered.html" | sed 's/href="//;s/".*//')
+check 'clear-filter link points back to the unfiltered page' "/h/$VIEW_TOKEN" "$CLEAR_HREF"
+
+BAR_HREF=$(grep -oE 'href="/h/[^"]*since=[^"]*until=[^"]*"' "$WORK/views.html" | head -1 | sed 's/href="//;s/"$//;s/&amp;/\&/g')
+check 'chart bar link renders the history page' 200 \
+	"$(curl -s -o /dev/null -w '%{http_code}' "$BASE$BAR_HREF")"
+
+echo
 echo '=== 8. unknown paths and methods are 404, never 500 ==='
 for probe in / /nonsense /ingest/extra /h /favicon.ico /h/ /img/events/x.jpg; do
 	check "GET $probe" 404 "$(curl -s -o /dev/null -w '%{http_code}' "$BASE$probe")"
