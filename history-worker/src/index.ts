@@ -452,13 +452,26 @@ nav a:hover { border-color: var(--muted); }
 .filter-note { color: var(--muted); font-size: .85rem; margin: -.5rem 0 1.25rem;
   display: flex; gap: .6rem; align-items: baseline; flex-wrap: wrap; }
 .filter-note a { color: var(--fg); }
+.thumb { cursor: zoom-in; }
+.sentinel { height: 1px; }
+.lightbox { position: fixed; inset: 0; background: rgba(10, 10, 9, .86); z-index: 100;
+  display: flex; align-items: center; justify-content: center; padding: 4vh 4vw; }
+.lightbox[hidden] { display: none; }
+.lightbox img { max-width: 100%; max-height: 100%; border-radius: 10px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
+.to-top { position: fixed; right: 1.25rem; bottom: 1.25rem; width: 2.75rem; height: 2.75rem;
+  border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--fg);
+  font-size: 1.15rem; line-height: 1; cursor: pointer; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); }
+.to-top[hidden] { display: none; }
+.to-top:hover { border-color: var(--muted); }
 `;
 
-// Re-renders the stored UTC instant as Melbourne time (this is a single-owner
-// household app, not a public one, so a fixed zone beats guessing the
-// visitor's). The server text is already Melbourne time too, so this is a
-// no-op in practice — it just keeps the page correct if that ever drifts.
-const LOCALIZE_TIMES = `
+// Shared by every page: time localisation, the click-to-zoom lightbox, the
+// back-to-top button, and scroll-driven loading of older pages. Infinite
+// scroll works by refetching this same worker's own server-rendered HTML for
+// the "older" href already computed by buildHref() and lifting the .card
+// elements out of it — no separate JSON endpoint needed.
+const COMMON_SCRIPT = `
 function localizeTimes() {
   for (const el of document.querySelectorAll("time[datetime]")) {
     const d = new Date(el.dateTime);
@@ -470,24 +483,105 @@ function localizeTimes() {
     });
   }
 }
+
+function openLightbox(href, alt) {
+  const lb = document.getElementById("lightbox");
+  if (!lb) return;
+  const img = lb.querySelector("img");
+  img.src = href;
+  img.alt = alt;
+  lb.hidden = false;
+  document.body.style.overflow = "hidden";
+}
+function closeLightbox() {
+  const lb = document.getElementById("lightbox");
+  if (!lb || lb.hidden) return;
+  lb.hidden = true;
+  lb.querySelector("img").src = "";
+  document.body.style.overflow = "";
+}
+function wireLightbox() {
+  document.querySelectorAll("a.thumb:not([data-wired])").forEach(function (a) {
+    a.dataset.wired = "1";
+    a.addEventListener("click", function (e) {
+      // Let modifier-clicks and middle-clicks behave like a normal link
+      // (open in a new tab) instead of being swallowed by the lightbox.
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      const img = a.querySelector("img");
+      openLightbox(a.dataset.full, img ? img.alt : "");
+    });
+  });
+}
+
+function setupBackToTop() {
+  const btn = document.getElementById("to-top");
+  if (!btn) return;
+  const update = function () { btn.hidden = window.scrollY < 400; };
+  window.addEventListener("scroll", update, { passive: true });
+  update();
+  btn.addEventListener("click", function () {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+}
+
+// Auto-loads the next "older" page as the sentinel at the bottom of the grid
+// scrolls into view, appending its cards to this page's grid in place.
+function setupInfiniteScroll() {
+  const sentinel = document.getElementById("scroll-sentinel");
+  const grid = document.querySelector(".grid");
+  if (!sentinel) return;
+  document.querySelectorAll("nav .older-link").forEach(function (a) { a.remove(); });
+
+  let hrefEl = sentinel;
+  let loading = false;
+  const observer = new IntersectionObserver(function (entries) {
+    if (!entries[0].isIntersecting) return;
+    loadMore();
+  }, { rootMargin: "1000px 0px" });
+
+  async function loadMore() {
+    const href = hrefEl.dataset.olderHref;
+    if (!href || loading) return;
+    loading = true;
+    try {
+      const res = await fetch(href, { cache: "no-store" });
+      if (!res.ok) return;
+      const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+      const nextSentinel = doc.getElementById("scroll-sentinel");
+      const newCards = doc.querySelectorAll(".grid .card");
+      if (grid) {
+        newCards.forEach(function (card) { grid.appendChild(card); });
+      }
+      hrefEl.dataset.olderHref = nextSentinel ? nextSentinel.dataset.olderHref || "" : "";
+      localizeTimes();
+      wireLightbox();
+      if (!hrefEl.dataset.olderHref) observer.disconnect();
+    } finally {
+      loading = false;
+    }
+  }
+
+  if (sentinel.dataset.olderHref) observer.observe(sentinel);
+}
+
+(function () {
+  const lb = document.getElementById("lightbox");
+  if (lb) lb.addEventListener("click", function (e) { if (e.target === lb) closeLightbox(); });
+  document.addEventListener("keydown", function (e) { if (e.key === "Escape") closeLightbox(); });
+})();
+
 localizeTimes();
+wireLightbox();
+setupBackToTop();
+setupInfiniteScroll();
 `;
 
-// Newest page only. Refetches the same HTML and swaps <main> when the
-// newest key or the stored count changes, so a tab left open picks up
-// ingest without a manual refresh. Older/cursor pages stay still.
-const LIVE_PAGE = `
-function localizeTimes() {
-  for (const el of document.querySelectorAll("time[datetime]")) {
-    const d = new Date(el.dateTime);
-    if (!isNaN(d)) el.textContent = d.toLocaleString("en-AU", {
-      timeZone: "Australia/Melbourne",
-      month: "short", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit",
-      hour12: false
-    });
-  }
-}
+// Newest page only. Refetches page 1 and prepends any card the polled HTML
+// has that this page doesn't (by key), so a tab left open picks up new
+// alerts without disturbing whatever the visitor has already scrolled in via
+// setupInfiniteScroll.
+const LIVE_EXTRA = `
 function markLive() {
   const count = document.querySelector(".count");
   if (count && !count.querySelector(".live")) {
@@ -507,12 +601,27 @@ async function poll() {
     const cur = document.querySelector("main");
     if (!next || !cur) return;
     if (next.dataset.newest === cur.dataset.newest && next.dataset.total === cur.dataset.total) return;
-    cur.replaceWith(next);
+    cur.dataset.newest = next.dataset.newest;
+    cur.dataset.total = next.dataset.total;
+    const curCount = cur.querySelector(".count");
+    const nextCount = next.querySelector(".count");
+    if (curCount && nextCount) curCount.innerHTML = nextCount.innerHTML;
+
+    const grid = cur.querySelector(".grid");
+    const seen = new Set(Array.from(grid ? grid.querySelectorAll(".card") : []).map(function (c) { return c.dataset.key; }));
+    const fresh = Array.from(next.querySelectorAll(".grid .card")).filter(function (c) { return !seen.has(c.dataset.key); });
+    if (grid && fresh.length > 0) {
+      fresh.reverse().forEach(function (c) { grid.prepend(c); });
+    } else if (!grid && fresh.length > 0) {
+      // First alert ever: page was rendered with the empty state, which has
+      // no grid to prepend into, so just take the freshly rendered <main>.
+      cur.replaceWith(next);
+    }
     localizeTimes();
+    wireLightbox();
     markLive();
   } catch (e) {}
 }
-localizeTimes();
 markLive();
 document.addEventListener("visibilitychange", function () {
   if (!document.hidden) poll();
@@ -620,8 +729,8 @@ function renderHistory(page: {
 			const href = `${page.basePath}/img/${path}`;
 			const kindClass = /^[a-z_]+$/.test(event.kind) ? ` kind-${event.kind}` : '';
 			const label = KIND_LABELS[event.kind] ?? event.kind;
-			return `<article class="card">
-<a href="${escapeHtml(href)}"><img src="${escapeHtml(href)}" alt="${escapeHtml(event.kind.replace(/_/g, ' '))} alert" loading="lazy"></a>
+			return `<article class="card" data-key="${escapeHtml(event.key)}">
+<a href="${escapeHtml(href)}" class="thumb" data-full="${escapeHtml(href)}"><img src="${escapeHtml(href)}" alt="${escapeHtml(event.kind.replace(/_/g, ' '))} alert" loading="lazy"></a>
 <div class="meta">
 <div class="head">
 <span class="when"><time datetime="${escapeHtml(event.timestamp)}" title="${escapeHtml(event.timestamp)}">${escapeHtml(melbourne(Date.parse(event.timestamp), CARD_TIME_FMT))}</time></span>
@@ -635,7 +744,9 @@ ${event.message === '' ? '' : `<div class="msg">${escapeHtml(event.message)}</di
 
 	const links: string[] = [];
 	if (page.newestHref !== null) links.push(`<a href="${escapeHtml(page.newestHref)}">&larr; Newest</a>`);
-	if (page.olderHref !== null) links.push(`<a href="${escapeHtml(page.olderHref)}">Older &rarr;</a>`);
+	// Progressive-enhancement fallback for no-JS visitors; setupInfiniteScroll
+	// removes it and loads further pages automatically instead.
+	if (page.olderHref !== null) links.push(`<a class="older-link" href="${escapeHtml(page.olderHref)}">Older &rarr;</a>`);
 
 	const newest = page.events[0]?.key ?? '';
 	const isFiltered = page.since !== null || page.until !== null;
@@ -668,9 +779,12 @@ ${
 			? `<p class="empty">${isFiltered ? 'No alerts in this range.' : 'No alerts yet.'}</p>`
 			: `<div class="grid">\n${cards}\n</div>`
 	}
+<div id="scroll-sentinel" class="sentinel" data-older-href="${escapeHtml(page.olderHref ?? '')}"></div>
 ${links.length === 0 ? '' : `<nav>${links.join('')}</nav>`}
 </main>
-<script>${page.isFirstPage ? LIVE_PAGE : LOCALIZE_TIMES}</script>
+<div id="lightbox" class="lightbox" hidden><img alt=""></div>
+<button id="to-top" class="to-top" type="button" aria-label="Back to top" hidden>&uarr;</button>
+<script>${COMMON_SCRIPT}${page.isFirstPage ? LIVE_EXTRA : ''}</script>
 </body>
 </html>
 `;
